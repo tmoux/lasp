@@ -300,27 +300,73 @@ decreasing_by
     have hAfterNat := USize.le_iff_toNat_le.mp hAfter
     omega
 
-/-- Inline 1-byte fast-path peel for `scanWhileBitmask64` (zero call overhead when 0 whitespace). -/
+/-- Inline 0-or-1-byte fast-path peel for `scanWhileBitmask64`
+    (zero function calls on 0 whitespace or single-space token separators!). -/
 @[inline] def scanWhileBitmask64Fast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
-    (pos : USize) (base : UInt8) (mask : UInt64) : USize :=
-  if h : pos < len then
-    let d := (getByte bs len hlen pos h).toUInt64 - base.toUInt64
-    if d < 64 && ((mask >>> d) &&& 1) != 0 then
-      scanWhileBitmask64 bs len hlen (pos + 1) base mask
+    (pos : USize) (base : UInt8) (base64 : UInt64) (mask : UInt64) : USize :=
+  if h0 : pos < len then
+    let d0 := (getByte bs len hlen pos h0).toUInt64 - base64
+    if d0 < 64 && ((mask >>> d0) &&& 1) != 0 then
+      let p1 := pos + 1
+      if h1 : p1 < len then
+        let d1 := (getByte bs len hlen p1 h1).toUInt64 - base64
+        if d1 < 64 && ((mask >>> d1) &&& 1) != 0 then
+          scanWhileBitmask64 bs len hlen (p1 + 1) base mask
+        else p1
+      else p1
     else pos
   else pos
 
-/-- Inline 1-byte fast-path peel for `scanWsAndLineComment` (zero call overhead when 0 whitespace/comment). -/
+/-- Inline 0-or-1-byte fast-path peel for `scanWsAndLineComment`
+    (zero function calls on 0 whitespace or single-space/newline separators!). -/
 @[inline] def scanWsAndLineCommentFast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
-    (pos : USize) (wsBase : UInt8) (wsMask : UInt64) (commentByte : UInt8) : USize :=
-  if h : pos < len then
-    let b := getByte bs len hlen pos h
-    let d := b.toUInt64 - wsBase.toUInt64
-    if d < 64 && ((wsMask >>> d) &&& 1) != 0 then
-      scanWsAndLineComment bs len hlen (pos + 1) wsBase wsMask commentByte
-    else if b == commentByte then
+    (pos : USize) (wsBase : UInt8) (wsBase64 : UInt64) (wsMask : UInt64) (commentByte : UInt8) : USize :=
+  if h0 : pos < len then
+    let b0 := getByte bs len hlen pos h0
+    let d0 := b0.toUInt64 - wsBase64
+    if d0 < 64 && ((wsMask >>> d0) &&& 1) != 0 then
+      let p1 := pos + 1
+      if h1 : p1 < len then
+        let b1 := getByte bs len hlen p1 h1
+        let d1 := b1.toUInt64 - wsBase64
+        if d1 < 64 && ((wsMask >>> d1) &&& 1) != 0 then
+          scanWsAndLineComment bs len hlen (p1 + 1) wsBase wsMask commentByte
+        else if b1 == commentByte then
+          scanWsAndLineComment bs len hlen p1 wsBase wsMask commentByte
+        else p1
+      else p1
+    else if b0 == commentByte then
       scanWsAndLineComment bs len hlen pos wsBase wsMask commentByte
     else pos
   else pos
+
+/-- Non-recursive `@[inline]` 1-3 digit unrolled unsigned ASCII integer scanner+parser
+    (falls back to `scanWhileRange` + `parseAsciiIntFast` for ≥ 4 digits).
+    Guarantees 100% inlining with zero heap allocations and a single pass over 1-3 digit ints. -/
+@[inline] def scanParseUIntInline {ρ : Type}
+    (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (tokStart pos : USize) (d0 : UInt8) (k : USize → Int → ρ) : ρ :=
+  let a0 := (d0 - 48).toUInt64
+  if h1 : pos < len then
+    let b1 := getByte bs len hlen pos h1
+    if (48 : UInt8) <= b1 && b1 <= (57 : UInt8) then
+      let a1 := a0 * 10 + (b1 - 48).toUInt64
+      let p1 := pos + 1
+      if h2 : p1 < len then
+        let b2 := getByte bs len hlen p1 h2
+        if (48 : UInt8) <= b2 && b2 <= (57 : UInt8) then
+          let a2 := a1 * 10 + (b2 - 48).toUInt64
+          let p2 := p1 + 1
+          if h3 : p2 < len then
+            let b3 := getByte bs len hlen p2 h3
+            if (48 : UInt8) <= b3 && b3 <= (57 : UInt8) then
+              let pEnd := scanWhileRange bs len hlen (p2 + 1) 48 57
+              k pEnd (parseAsciiIntFast bs len hlen tokStart pEnd)
+            else k p2 (Int.ofNat a2.toNat)
+          else k p2 (Int.ofNat a2.toNat)
+        else k p1 (Int.ofNat a1.toNat)
+      else k p1 (Int.ofNat a1.toNat)
+    else k pos (Int.ofNat a0.toNat)
+  else k pos (Int.ofNat a0.toNat)
 
 end Lasp.Runtime
