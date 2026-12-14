@@ -122,9 +122,81 @@ private def runOneBench {α : Type} [BEq α] [Repr α]
   IO.println s!"{padRight name 7} | {padLeft s!"{sizeKB} KB" 6} | {padLeft s!"{formatFixed1 fMed} us" 10} ({padLeft s!"{formatFixed1 fMbps} MB/s" 11}) | {padLeft s!"{formatFixed1 pMed} us" 11} ({padLeft s!"{formatFixed1 pMbps} MB/s" 10}) | {padLeft s!"{formatFixed2 ratio}x" 7}"
   return ratio
 
+private def runHandwritten : IO Unit := do
+  let c ← loadCorpora
+  let sink ← IO.mkRef (0 : UInt64)
+  IO.println "Benchmark |  Size  |         lasp-fused         |     Handwritten Lean 4     |  Ratio"
+  IO.println "----------+--------+----------------------------+----------------------------+--------"
+  let one {α : Type} [BEq α] [Repr α] (name : String) (input : ByteArray)
+      (fused : ByteArray → Except ParseError α) (hw : ByteArray → Except String α) : IO Float := do
+    let v1 ← match fused input with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"{name} fused err: {e.pretty input}"
+    let v2 ← match hw input with
+      | .ok v => pure v
+      | .error e => throw <| IO.userError s!"{name} hw err: {e}"
+    if v1 != v2 then
+      throw <| IO.userError s!"{name} mismatch: fused={repr v1} vs hw={repr v2}"
+    let (fMed, _, fMbps) ← benchFn (fun bs => (fused bs).isOk) input sink
+    let (hMed, _, hMbps) ← benchFn (fun bs => (hw bs).isOk) input sink
+    let ratio := if fMed > 0.0 then hMed / fMed else 0.0
+    let sizeKB := input.size / 1024
+    IO.println s!"{padRight name 9} | {padLeft s!"{sizeKB} KB" 6} | {padLeft s!"{formatFixed1 fMed} us" 10} ({padLeft s!"{formatFixed1 fMbps} MB/s" 11}) | {padLeft s!"{formatFixed1 hMed} us" 10} ({padLeft s!"{formatFixed1 hMbps} MB/s" 11}) | {padLeft s!"{formatFixed2 ratio}x" 7}"
+    return ratio
+  let r1 ← one "http" c.http parseHttp HandwrittenBaseline.runHttp
+  let r2 ← one "json" c.json parseJson HandwrittenBaseline.runJson
+  let r3 ← one "ppm"  c.ppm  parsePpm  HandwrittenBaseline.runPpm
+  let r4 ← one "dyck" c.dyck parseDyck HandwrittenBaseline.runDyck
+  let gm := Float.pow (r1 * r2 * r3 * r4) 0.25
+  let check ← sink.get
+  IO.println "----------+--------+----------------------------+----------------------------+--------"
+  IO.println s!"Geomean (lasp-fused vs Handwritten Lean 4): {formatFixed2 gm}x (runs={check})"
+
+private def runUnstaged : IO Unit := do
+  let sink ← IO.mkRef (0 : UInt64)
+  let smallHttp := genHttp 10
+  let smallCsv  := genCsv 25 8
+  let smallToml := genToml 10
+  let smallProm := genProm 15
+  IO.println "Benchmark |  Size  |         lasp-fused         |       lasp-unstaged        | Speedup"
+  IO.println "----------+--------+----------------------------+----------------------------+--------"
+  let one {Tok : Type} [DecidableEq Tok] [TokenName Tok] {Payload : Tok → Type} {α : Type}
+      (name : String) (input : ByteArray)
+      (lex : StagedLexer ByteArray Tok Payload) (g : Hoas [] SAct Tok Payload α)
+      (fused : ByteArray → Except ParseError α) : IO Float := do
+    let unstaged : ByteArray → Bool :=
+      match Lexer.canonicalize lex with
+      | .error _ => fun _ => false
+      | .ok cl =>
+        match Typecheck.typecheck (Hoas.toGrammar g) with
+        | .error _ => fun _ => false
+        | .ok cg =>
+          match DGNFNorm.normalize cg with
+          | .error _ => fun _ => false
+          | .ok dgnf =>
+            let fg := Fusion.fuse cl dgnf
+            fun bs => (Fusion.interpFused fg bs).isOk
+    if !unstaged input then
+      throw <| IO.userError s!"{name} unstaged failed!"
+    let (fMed, _, fMbps) ← benchFn (fun bs => (fused bs).isOk) input sink 5 11
+    let (uMed, _, uMbps) ← benchFn unstaged input sink 2 7
+    let ratio := if fMed > 0.0 then uMed / fMed else 0.0
+    IO.println s!"{padRight name 9} | {padLeft s!"{input.size} B" 6} | {padLeft s!"{formatFixed1 fMed} us" 10} ({padLeft s!"{formatFixed1 fMbps} MB/s" 11}) | {padLeft s!"{formatFixed1 uMed} us" 10} ({padLeft s!"{formatFixed1 uMbps} MB/s" 11}) | {padLeft s!"{formatFixed1 ratio}x" 7}"
+    return ratio
+  let r1 ← one "http" smallHttp httpLexer httpGrammar parseHttp
+  let r2 ← one "csv"  smallCsv  csvLexer  csvGrammar  parseCsv
+  let r3 ← one "toml" smallToml tomlLexer tomlGrammar parseToml
+  let r4 ← one "prom" smallProm promLexer promGrammar parseProm
+  let gm := Float.pow (r1 * r2 * r3 * r4) 0.25
+  let check ← sink.get
+  IO.println "----------+--------+----------------------------+----------------------------+--------"
+  IO.println s!"Geomean staging speedup (lasp-fused vs lasp-unstaged): {formatFixed1 gm}x (runs={check})"
+
 def main (args : List String) : IO Unit := do
   match args with
   | ["--stats"] => printStats
+  | ["--handwritten"] => runHandwritten
+  | ["--unstaged"] => runUnstaged
   | _ =>
     let c ← loadCorpora
     let sink ← IO.mkRef (0 : UInt64)

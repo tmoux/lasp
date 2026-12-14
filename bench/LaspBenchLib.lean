@@ -2,3 +2,4 @@ import LaspBenchLib.Grammars
 import LaspBenchLib.Compiled
 import LaspBenchLib.DataGen
 import LaspBenchLib.ParsecBaseline
+import LaspBenchLib.HandwrittenBaseline
