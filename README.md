@@ -10,9 +10,9 @@ Grammars and lexers are written declaratively using higher-order combinators, st
 
 ## Highlights
 
-- **Guaranteed linear-time parsing with zero backtracking**: An algebraic type system rejects ambiguous alternations, left recursion, unguarded fixed points, and nullable lexer rules at compile time.
-- **Declarative combinators, native fused performance**: Write composable lexers and grammars in Lean 4; `compile_parser` fuses lexing and parsing into a single zero-copy pass over `ByteArray` reaching up to **2.7 GB/s**.
-- **Machine-checked formal proofs**: End-to-end semantic preservation from typed source grammars through DGNF normalization and lexer–parser fusion (`normalize_sound`, `fuse_sound`, `compile_pipeline_sound`), alongside derivative, lexer, type-soundness, SIMD lookup-table, and runtime-scanner proofs, are formally verified in Lean 4 with zero `sorry`s.
+- **Guaranteed linear-time parsing with zero backtracking**: An algebraic type system (with zero-fuel well-founded Kleene fixed-point inference) rejects ambiguous alternations, left recursion, unguarded fixed points, and nullable lexer rules at compile time.
+- **Declarative combinators, native fused performance**: Write composable lexers and grammars in Lean 4 with RFC 3629 UTF-8 regex combinators and zero-copy `ByteSpan` token decoders; `compile_parser` and `compile_prefix_parser` fuse lexing and parsing into a single zero-copy pass over `ByteArray` reaching up to **2.7 GB/s**.
+- **Machine-checked formal proofs**: Total DGNF normalization (`flap` Theorem 3.7: `norm_no_leftover_vars`, `normalize_validate_nil`) and end-to-end semantic preservation (`normalize_sound`, `fuse_sound`, `compile_pipeline_sound`), alongside derivative, lexer, type-soundness, SIMD lookup-table, and runtime-scanner proofs, are formally verified in Lean 4 with zero `sorry`s.
 - **Zero-cost cold-path diagnostics**: Hot paths run with zero error-state allocation and fall back on failure to structured UTF-8 line/column diagnostics with expected token sets and source snippets.
 
 ## Quick Start
@@ -86,10 +86,10 @@ Seven proof modules under `Lasp/Proofs/` verify core compiler and runtime proper
 | `Lasp.Proofs.Lexer` | `canonRule_nonEmpty`, `fusedProd_nonEmpty`, `canonicalize_pairwise_disjoint` (priority-preserving lexer rules are pairwise disjoint) |
 | `Lasp.Proofs.Grammar` | `hasType_sound` (algebraic type soundness over full Kleene least fixed-point `MatchesG` including mutually recursive `fixRec`), `hasType_alt_unambiguous` (single-token lookahead unambiguity of alternations) |
 | `Lasp.Proofs.Fusion` | `fuse_sound` (bidirectional semantic preservation of lexer–parser fusion: `MatchesFusedWithTrail (Fusion.fuse lex g) bs ↔ ∃ ts, LexMatches lex bs ts ∧ MatchesDGNF g ts`) |
-| `Lasp.Proofs.DGNF` | `normalize_sound` (bidirectional semantic preservation of DGNF normalization including `fixRec`, `letIn`, `foldL`/`foldL1`, and placeholder elimination: `MatchesDGNF dgnf w ↔ MatchesG .nil g w`), `compile_pipeline_sound` (end-to-end preservation from typed source grammar through DGNF and fusion to byte-level matching) |
+| `Lasp.Proofs.DGNF` | `norm_no_leftover_vars`, `normalize_dgnf_nodup`, `normalize_dgnf_guarded_eps`, `normalize_validate_nil` (`flap` Theorem 3.7: total normalization always produces a valid, placeholder-free DGNF), `normalize_sound` (`MatchesDGNF (DGNFNorm.normalize cg) w ↔ MatchesG .nil cg.raw w`), `compile_pipeline_sound` (end-to-end byte-level semantic preservation) |
 | `Lasp.Proofs.Runtime` | `scanUntil1_ge`, `scanUntil1_le`, `scanUntil1_stop`, and monotonicity/bounds proofs for bulk byte scanners |
 
-In addition, Lean's dependent types enforce structural compiler invariants directly in the IR: the typechecker returns a kernel-checked `HasType` proof, lexer rules carry `regex.nullable = false` proofs, and DGNF tables use signature-indexed heterogeneous lists with no placeholder states or casts.
+In addition, Lean's dependent types enforce structural compiler invariants directly in the IR: the zero-fuel typechecker returns an intrinsically verified `AnnChecked` derivation, lexer rules carry `regex.nullable = false` proofs, `DGNFNorm.normalize` is total (requiring no runtime DGNF validation), and DGNF tables use signature-indexed heterogeneous lists with no placeholder states or casts.
 
 ## Benchmarks
 
@@ -120,6 +120,20 @@ xychart-beta
 
 Across representative grammars, `lasp` also runs **6.51×** faster (geomean) than idiomatic hand-written imperative Lean 4 (`do`/`while`/`mut` over `ByteArray`) and **620.9×** faster than the unstaged interpreter.
 
+### Lean 4 Standard Library Drop-In Replacements
+
+As a practical validation, we also implemented drop-in `lasp` replacements producing the exact AST types of six `Std.Internal.Parsec`-based parsers in Lean 4's standard library (`StdLratPoc`, `StdHttpPoc`, `StdJsonPoc`), verified for exact output equality:
+
+| Stdlib Parser Replaced | Workload | `lasp` Drop-In | Lean 4 Stdlib | Speedup |
+|---|---:|---:|---:|---:|
+| **`Std.Tactic.BVDecide.LRAT.Parser.Text`** | 195 KB (5,000 actions) | 991.3 μs (**202.1 MB/s**) | 2,135.0 μs (93.9 MB/s) | **2.15×** |
+| **`Lean.Meta.Tactic.BVDecide.External.ModelParser`** | 182 KB (30,000 literals) | 701.4 μs (**266.5 MB/s**) | 1,829.3 μs (102.2 MB/s) | **2.61×** |
+| **`Std.Http.Protocol.H1` (Request-Line + Headers)** | 184 KB (500 requests + body) | 2,035.9 μs (**92.7 MB/s**) | 6,996.3 μs (27.0 MB/s) | **3.44×** |
+| **`Std.Http.Protocol.H1.parseRequestLine` (40 methods)** | 116 KB (4,000 lines) | 3,187.5 μs (**37.5 MB/s**) | 11,328.7 μs (10.6 MB/s) | **3.55×** |
+| **`Std.Http.URI.Parser.parseRequestTarget`** | 167 KB (2,000 URIs) | 9,645.7 μs (**17.8 MB/s**) | 15,354.2 μs (11.2 MB/s) | **1.59×** |
+| **`Lean.Json.parse` (`String` drop-in)** | 64 KB (80 real objects) | 315.1 μs (**209.1 MB/s**) | 498.6 μs (132.2 MB/s) | **1.58×** *(up to **3.50×** on numeric arrays)* |
+| **Geometric mean** | — | — | — | **2.36×** |
+
 ## Architecture
 
 ```mermaid
@@ -135,14 +149,15 @@ flowchart LR
 ```
 
 1. **Lexer Canonicalization**: Verifies every rule is non-nullable and disambiguates overlapping rules by priority using regex complement and intersection.
-2. **Algebraic Typechecking**: Computes `(nullable, first, follow-last)` types in a fixed point and enforces `apart` / `separable` invariants so every choice is resolved in 1 token of lookahead.
-3. **DGNF Normalization**: Converts grammars into Deterministic Greibach Normal Form with explicit tail-recursive loops (`manyFoldL` / `sepByFoldL` / `chainl1`) and structural sharing.
+2. **Algebraic Typechecking**: Computes `(nullable, first, follow-last)` types via well-founded Kleene fixed-point recursion on the finite grammar token lattice and enforces `apart` / `separable` invariants so every choice is resolved in 1 token of lookahead.
+3. **DGNF Normalization**: Totally converts checked grammars into Deterministic Greibach Normal Form with explicit tail-recursive loops (`manyFoldL` / `sepByFoldL` / `chainl1`) and structural sharing.
 4. **Lexer–Parser Fusion**: Substitutes canonical token regexes into every nonterminal and loop, erasing the intermediate token stream while preserving longest-match semantics.
-5. **DFA Compilation & Codegen**: Builds memoized Brzozowski DFAs over compressed equivalence classes and emits specialized Lean 4 functions compiled through LCNF to C.
+5. **DFA Compilation & Codegen**: Builds memoized Brzozowski DFAs over compressed equivalence classes and emits specialized Lean 4 functions (`compile_parser` for full inputs and `compile_prefix_parser` for streaming/prefix parsing) compiled through LCNF to C.
 
 ### Key Optimizations
 
 - **Proof-carrying zero-overhead indexing**: *Context*: Standard `ByteArray` indexing uses `Nat` bounds checks. *Approach*: Hot paths index with native `USize` and erased `pos < len` proofs via `ByteArray.uget`. *Impact*: Compiles to single unchecked C loads with zero `Nat` boxing or reference counting.
+- **Zero-copy `ByteSpan` token decoding**: *Context*: Slicing matched tokens into temporary `ByteArray`s allocates on every string, header, or number token. *Approach*: `Lexer.emitWithSpan` passes a `(bs, start, stop)` view directly to token decoders, backed by single-allocation `ByteArray → String` copying (`lasp_bytes_to_string`) and SIMD byte search. *Impact*: Eliminates intermediate buffer copies in AST-building parsers such as `Lean.Json.parse` and `Std.Http`.
 - **First-order scanners and AVX2/SSE2 SIMD kernels**: *Context*: Generic byte loops bottleneck on long strings, headers, CSV fields, and comments. *Approach*: Self-looping DFA states synthesize cost-ordered predicates (`eq`, `range`, `orRange`, `bitmask64`, `lut`) and dispatch stop-byte and ASCII nibble-LUT runs to runtime-detected AVX2/SSE2 kernels. *Impact*: Pushes `http` to 2.5+ GB/s and `prom`/`json`/`csv` past 1.2 GB/s.
 - **0/1-space inline whitespace peels**: *Context*: Whitespace skippers are invoked at almost every token boundary, where 0 or 1 spaces dominate. *Approach*: Emit an inline 2-byte register-bitmask check before calling the general whitespace/comment scanner. *Impact*: Eliminates out-of-line calls on single-space separators, yielding +87% on `ppm` and +44% on `toml`.
 - **DFA state inlining, leaf NT inlining, and fused integer scanning**: *Context*: Multi-state DFAs and leaf nonterminals (delimiters, `\r\n`, `[0-9]+` integers) introduce function calls and `ParseRes` allocations. *Approach*: Inline 1-hop DFAs, leaf states, linear keyword chains, 1–4 byte literal NTs, and 1–3 digit unrolled CPS integer scanning. *Impact*: Eliminates per-token allocations and double-scanning, lifting `ppm` past 1 GB/s.
@@ -161,7 +176,7 @@ Build the library and verify all formal proofs:
 lake build Lasp
 ```
 
-Run the test suite (static rejection tests, synthesizer tests, diagnostics, and full differential verification across all 10 benchmarks):
+Run the test suite (static rejection tests, synthesizer tests, diagnostics, and full differential verification across all 10 benchmarks plus the stdlib drop-in PoCs):
 
 ```bash
 lake exe lasp-test
@@ -171,6 +186,8 @@ Run benchmarks:
 
 ```bash
 lake exe lasp-bench               # lasp vs Std.Internal.Parsec.ByteArray (all 10)
+lake exe lasp-bench --stdlib      # lasp drop-ins vs Lean 4 stdlib (LRAT, Model, HTTP, URI, JSON)
+lake exe lasp-bench --json-stdlib # lasp-json vs Lean.Json.parse across 3 JSON corpora
 lake exe lasp-bench --handwritten # lasp vs hand-written imperative Lean 4
 lake exe lasp-bench --unstaged    # staged vs unstaged lasp
 lake exe lasp-bench --stats       # DGNF / Fusion compile-time statistics
