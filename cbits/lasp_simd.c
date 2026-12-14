@@ -436,3 +436,31 @@ LEAN_EXPORT lean_obj_res lasp_parse_ascii_int(b_lean_obj_arg bs, size_t len,
   }
   return lean_nat_to_int(lean_uint64_to_nat(acc));
 }
+
+LEAN_EXPORT lean_obj_res lasp_bytes_to_string(b_lean_obj_arg bs, size_t start, size_t stop) {
+  size_t len = lean_sarray_size(bs);
+  if (stop > len) stop = len;
+  if (start >= stop) return lean_mk_string_from_bytes("", 0);
+  const char *p = (const char *)(lean_sarray_cptr(bs) + start);
+  return lean_mk_string_from_bytes(p, stop - start);
+}
+
+LEAN_EXPORT uint8_t lasp_span_contains_byte(b_lean_obj_arg bs, size_t start, size_t stop, uint8_t needle) {
+  size_t len = lean_sarray_size(bs);
+  if (stop > len) stop = len;
+  if (start >= stop) return 0;
+  const uint8_t *base = lean_sarray_cptr(bs);
+#if defined(__x86_64__) || defined(_M_X64)
+  size_t found;
+  if (__builtin_expect(lasp_avx2_enabled, 1))
+    found = scan_until1_avx2(base, start, stop, needle);
+  else
+    found = scan_until1_sse2(base, start, stop, needle);
+  return found < stop ? 1 : 0;
+#else
+  for (size_t i = start; i < stop; i++) {
+    if (base[i] == needle) return 1;
+  }
+  return 0;
+#endif
+}

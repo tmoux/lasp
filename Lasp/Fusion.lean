@@ -28,6 +28,7 @@ inductive FusedPayload (arr : Type → Type → Type) (S : Type) : Type → Type
   | const : arr Unit α → FusedPayload arr S α
   | slice : FusedPayload arr S S
   | withFn : arr S α → FusedPayload arr S α
+  | withSpan : arr Runtime.ByteSpan α → FusedPayload arr S α
   | int   : FusedPayload arr S Int
 
 namespace FusedPayload
@@ -37,6 +38,7 @@ def needsSlice : FusedPayload arr S α → Bool
   | .const _ => false
   | .slice => true
   | .withFn _ => true
+  | .withSpan _ => true
   | .int => true
 
 end FusedPayload
@@ -171,6 +173,11 @@ def matchCanonRule [DecidableEq Tok]
       let seq' : NTSeq ntSig loopSig arr (Payload t') r := h ▸ tailSeq
       some ⟨cr.regex, cr.hNonNull, Payload t', .withFn f, seq'⟩
     else none
+  | .emitWithSpan t' f =>
+    if h : expectedTok = t' then
+      let seq' : NTSeq ntSig loopSig arr (Payload t') r := h ▸ tailSeq
+      some ⟨cr.regex, cr.hNonNull, Payload t', .withSpan f, seq'⟩
+    else none
   | .emitInt t' hEq =>
     if h : expectedTok = t' then
       let seq' : NTSeq ntSig loopSig arr Int r := (hEq ▸ h ▸ tailSeq)
@@ -192,6 +199,7 @@ def ruleToken : LexAction arr S Tok Payload → Option Tok
   | .emitConst t _ => some t
   | .emitSlice t _ => some t
   | .emitWith t _ => some t
+  | .emitWithSpan t _ => some t
   | .emitInt t _ => some t
 
 private def computeReject [DecidableEq Tok]
@@ -348,35 +356,20 @@ private def extractPayload (bs : ByteArray) (startPos endPos : Nat) :
   | _, .const c => c.fn ()
   | _, .slice => bs.extract startPos endPos
   | _, .withFn f => f.fn (bs.extract startPos endPos)
+  | _, .withSpan f => f.fn ⟨bs, startPos.toUSize, endPos.toUSize⟩
   | _, .int => Lexer.parseAsciiInt bs startPos endPos
 
-/-- Unstaged fused interpreter over `ByteArray` (zero-fuel well-founded recursion,
-    used for cold-path diagnostics and differential testing against compiled parsers). -/
-def interpFused (fg : FusedGrammar SAct ByteArray α) (bs : ByteArray) :
-    Except ParseError α :=
-  match parseNT fg.start 0 with
+/-- Unstaged fused prefix interpreter starting at `startPos` (returns `(val, endPos)` without
+    requiring `eof`, zero-fuel well-founded recursion). -/
+def interpFusedPrefix (fg : FusedGrammar SAct ByteArray α) (bs : ByteArray)
+    (startPos : Nat := 0) : Except ParseError (α × Nat) :=
+  match parseNT fg.start startPos with
   | .error err => .error err
-  | .ok ⟨(val, pos), _⟩ =>
-    -- Consume any trailing skip tokens
-    let endPos := consumeTrailingSkip pos
-    if endPos == bs.size then
-      .ok val
-    else
-      .error (ParseError.make bs endPos [.eof])
+  | .ok ⟨(val, pos), _⟩ => .ok (val, pos)
 where
   mkErr (errId : Nat) (pos : Nat) : ParseError :=
     let items := if h : errId < fg.errorTable.size then fg.errorTable[errId] else []
     ParseError.make bs pos items
-
-  consumeTrailingSkip (pos : Nat) : Nat :=
-    if fg.skipRegex == .bot then pos
-    else
-      match longestMatch bs pos #[] fg.skipRegex .bot with
-      | .skip nextPos =>
-        if h : pos < nextPos ∧ nextPos ≤ bs.size then consumeTrailingSkip nextPos else pos
-      | _ => pos
-  termination_by bs.size - pos
-  decreasing_by omega
 
   parseNT {r : Type} (nid : Idx fg.ntSig r) (pos : Nat) :
       Except ParseError { res : r × Nat // pos ≤ res.2 } :=
@@ -477,6 +470,29 @@ where
       · have hEq : bs.size - pos' = bs.size - pos := by omega
         rw [hEq]
         exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
+
+/-- Unstaged fused interpreter over `ByteArray` (zero-fuel well-founded recursion,
+    used for cold-path diagnostics and differential testing against compiled parsers). -/
+def interpFused (fg : FusedGrammar SAct ByteArray α) (bs : ByteArray) :
+    Except ParseError α :=
+  match interpFusedPrefix fg bs 0 with
+  | .error err => .error err
+  | .ok (val, pos) =>
+    let endPos := consumeTrailingSkip pos
+    if endPos == bs.size then
+      .ok val
+    else
+      .error (ParseError.make bs endPos [.eof])
+where
+  consumeTrailingSkip (pos : Nat) : Nat :=
+    if fg.skipRegex == .bot then pos
+    else
+      match longestMatch bs pos #[] fg.skipRegex .bot with
+      | .skip nextPos =>
+        if _h : pos < nextPos ∧ nextPos ≤ bs.size then consumeTrailingSkip nextPos else pos
+      | _ => pos
+  termination_by bs.size - pos
+  decreasing_by omega
 
 end Fusion
 end Lasp

@@ -182,6 +182,32 @@ def alphaNum : Regex := mkAlt alpha digit
 def hexDigit : Regex := mkAlt digit (mkAlt (byteRange 65 70) (byteRange 97 102))
 def space : Regex := oneOf " \t\r\n"
 
+/-- UTF-8 continuation byte (`0x80..0xBF`). -/
+def utf8Cont : Regex := byteRange 0x80 0xBF
+
+/-- RFC 3629 exact multi-byte UTF-8 scalar value (`U+0080..U+10FFFF`, excluding
+    overlong encodings and UTF-16 surrogates `U+D800..U+DFFF`). -/
+def utf8NonAscii : Regex :=
+  let b2 := mkSeq (byteRange 0xC2 0xDF) utf8Cont
+  let b3 := alts [
+    mkSeq (byte 0xE0) (mkSeq (byteRange 0xA0 0xBF) utf8Cont),
+    mkSeq (byteRange 0xE1 0xEC) (mkSeq utf8Cont utf8Cont),
+    mkSeq (byte 0xED) (mkSeq (byteRange 0x80 0x9F) utf8Cont),
+    mkSeq (byteRange 0xEE 0xEF) (mkSeq utf8Cont utf8Cont)
+  ]
+  let b4 := alts [
+    mkSeq (byte 0xF0) (mkSeq (byteRange 0x90 0xBF) (mkSeq utf8Cont utf8Cont)),
+    mkSeq (byteRange 0xF1 0xF3) (mkSeq utf8Cont (mkSeq utf8Cont utf8Cont)),
+    mkSeq (byte 0xF4) (mkSeq (byteRange 0x80 0x8F) (mkSeq utf8Cont utf8Cont))
+  ]
+  mkAlt b2 (mkAlt b3 b4)
+
+/-- Any valid RFC 3629 UTF-8 Unicode scalar value (`U+0000..U+10FFFF`). -/
+def utf8Char : Regex := mkAlt (byteRange 0x00 0x7F) utf8NonAscii
+
+/-- Any valid RFC 3629 UTF-8 scalar value with ASCII code point `>= lo` (e.g. `0x20` for JSON). -/
+def utf8From (lo : UInt8) : Regex := mkAlt (byteRange lo 0x7F) utf8NonAscii
+
 infixr:65 " ++ᵣ " => Regex.mkSeq
 infixr:60 " |ᵣ " => Regex.mkAlt
 

@@ -50,6 +50,7 @@ inductive PlanPayload where
   | const (expr : ActExpr)
   | slice
   | withFn (expr : ActExpr)
+  | withSpan (expr : ActExpr)
   | int
   deriving Repr, BEq
 
@@ -101,6 +102,7 @@ private def erasePayload : {v : Type} → FusedPayload SAct ByteArray v → Plan
   | _, .const c => .const c.expr
   | _, .slice => .slice
   | _, .withFn f => .withFn f.expr
+  | _, .withSpan f => .withSpan f.expr
   | _, .int => .int
 
 private def eraseSeq : {x y : Type} → NTSeq ntSig loopSig SAct x y → List PlanStep
@@ -219,10 +221,10 @@ partial def parse (s : String) : TyDesc :=
   if t.isEmpty then .unknown
   else if t == "Unit" || t == "PUnit" then .unit
   else
-    -- Only split top-level `×` if there is no top-level `→` (since `×` binds tighter than `→`)
-    match splitTop t '→' with
-    | some _ => .raw t
-    | none =>
+    -- Only split top-level `×` if there is no looser top-level `→` or `⊕`
+    match splitTop t '→', splitTop t '⊕' with
+    | some _, _ | _, some _ => .raw t
+    | none, none =>
       match splitTop t '×' with
       | some (a, b) => .prod (parse a) (parse b)
       | none => .raw t
@@ -270,6 +272,7 @@ private def inferPayloadTy : PlanPayload → TyDesc
   | .slice => .raw "ByteArray"
   | .const e => inferActCod .unit e
   | .withFn e => inferActCod (.raw "ByteArray") e
+  | .withSpan e => inferActCod (.raw "Lasp.Runtime.ByteSpan") e
 
 private def inferPlanTypes (plan : CompiledPlan) (startTySrc : String) :
     Array TyDesc × Array TyDesc := Id.run do
@@ -524,6 +527,7 @@ private def renderPayloadExpr (pl : PlanPayload) (uses : Bool) (startVar endVar 
     | .int => "(0 : Int)"
     | .slice => "ByteArray.empty"
     | .withFn e => e.applySrc "ByteArray.empty"
+    | .withSpan e => e.applySrc "Lasp.Runtime.ByteSpan.empty"
   else
     match pl with
     | .unit => "()"
@@ -531,6 +535,7 @@ private def renderPayloadExpr (pl : PlanPayload) (uses : Bool) (startVar endVar 
     | .int => s!"Lasp.Runtime.parseAsciiIntFast bs len hlen {startVar} {endVar}"
     | .slice => s!"Lasp.Runtime.sliceBytes bs {startVar} {endVar}"
     | .withFn e => e.applySrc s!"(Lasp.Runtime.sliceBytes bs {startVar} {endVar})"
+    | .withSpan e => e.applySrc s!"(Lasp.Runtime.ByteSpan.mk bs {startVar} {endVar})"
 
 private def digitByteSet : ByteSet := ByteSet.range 48 57
 
@@ -1050,14 +1055,20 @@ private def renderUnitDFA
       else (acc.reverse, cur)
 
   let collapsedStates : Array Bool := Id.run do
-    let mut col := Array.replicate dfa.states.size false
-    for st in dfa.states do
-      if st.id > 0 && st.edges.isEmpty then continue
+    let mut reachable := Array.replicate dfa.states.size false
+    if 0 < reachable.size then reachable := reachable.set! 0 true
+    let mut queue : Array Nat := #[0]
+    let mut head := 0
+    while head < queue.size do
+      let sid := queue[head]!
+      head := head + 1
+      let st := dfa.states[sid]!
       for (_, dst) in st.edges do
-        let (steps, _) := followChain dst 8 []
-        for (_, mid) in steps do
-          if mid < col.size then col := col.set! mid true
-    return col
+        let (_, finalDst) := followChain dst 8 []
+        if finalDst < reachable.size && !reachable[finalDst]! then
+          reachable := reachable.set! finalDst true
+          queue := queue.push finalDst
+    return reachable.map (!·)
 
   let mut out := ""
   let finishName := s!"{prefixName}_fin"
@@ -1210,7 +1221,7 @@ private def renderUnitDFA
 
 /-- Generate the complete Lean 4 command source for `compile_parser <fnName> (<lex>, <gram>)`. -/
 def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
-    (startTySrc : String) (plan : CompiledPlan) : String × Nat :=
+    (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false) : String × Nat :=
   let (ntTys, loopAccTys) := inferPlanTypes plan startTySrc
   let nsName := s!"LaspGen_{fnName}"
   let skipFB := firstBytes plan.skipRegex
@@ -1319,39 +1330,72 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       s := s ++ s!"private def {name} : \{ b : ByteArray // b.size = 16 } := Lasp.Runtime.mkAsciiNibbleLut ({bset.w0} : UInt64) ({bset.w1} : UInt64)\n"
     return s
   let startUnit := ntTys[plan.startNT]! == .unit
-  let runStart :=
-    if startUnit then
-      s!"  let endPos := {nsName}.nt_{plan.startNT} bs len rfl 0\n" ++
-      s!"  if endPos <= len then\n" ++
-      s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
-      s!"    if finalPos == len then Except.ok ()\n" ++
-      s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
-      s!"  else\n" ++
-      s!"    {nsName}.coldError bs\n"
+  let (coldDecl, entryDecl) :=
+    if prefixMode then
+      let cold :=
+        s!"@[noinline] def coldError (bs : ByteArray) (startPos : USize) : Except Lasp.ParseError (({startTySrc}) × USize) :=\n" ++
+        s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
+        s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
+        s!"  | Except.ok cl =>\n" ++
+        s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
+        s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
+        s!"    | Except.ok cg =>\n" ++
+        s!"      match Lasp.Fusion.interpFusedPrefix (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs startPos.toNat with\n" ++
+        s!"      | Except.ok (v, p) => Except.ok (v, p.toUSize)\n" ++
+        s!"      | Except.error e => Except.error e\n\n"
+      let runPrefix :=
+        if startUnit then
+          s!"  let endPos := {nsName}.nt_{plan.startNT} bs len rfl startPos\n" ++
+          s!"  if endPos <= len then Except.ok ((), endPos)\n" ++
+          s!"  else {nsName}.coldError bs startPos\n"
+        else
+          s!"  match {nsName}.nt_{plan.startNT} bs len rfl startPos with\n" ++
+          s!"  | Lasp.Runtime.ParseRes.ok endPos val => Except.ok (val, endPos)\n" ++
+          s!"  | Lasp.Runtime.ParseRes.err => {nsName}.coldError bs startPos\n"
+      let entry :=
+        s!"def {fnName} (bs : ByteArray) (startPos : USize := 0) : Except Lasp.ParseError (({startTySrc}) × USize) :=\n" ++
+        s!"  let len := bs.usize\n" ++
+        runPrefix
+      (cold, entry)
     else
-      s!"  match {nsName}.nt_{plan.startNT} bs len rfl 0 with\n" ++
-      s!"  | Lasp.Runtime.ParseRes.ok endPos val =>\n" ++
-      s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
-      s!"    if finalPos == len then Except.ok val\n" ++
-      s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
-      s!"  | Lasp.Runtime.ParseRes.err =>\n" ++
-      s!"    {nsName}.coldError bs\n"
+      let cold :=
+        s!"@[noinline] def coldError (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
+        s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
+        s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
+        s!"  | Except.ok cl =>\n" ++
+        s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
+        s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
+        s!"    | Except.ok cg =>\n" ++
+        s!"      Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs\n\n"
+      let runStart :=
+        if startUnit then
+          s!"  let endPos := {nsName}.nt_{plan.startNT} bs len rfl 0\n" ++
+          s!"  if endPos <= len then\n" ++
+          s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
+          s!"    if finalPos == len then Except.ok ()\n" ++
+          s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
+          s!"  else\n" ++
+          s!"    {nsName}.coldError bs\n"
+        else
+          s!"  match {nsName}.nt_{plan.startNT} bs len rfl 0 with\n" ++
+          s!"  | Lasp.Runtime.ParseRes.ok endPos val =>\n" ++
+          s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
+          s!"    if finalPos == len then Except.ok val\n" ++
+          s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
+          s!"  | Lasp.Runtime.ParseRes.err =>\n" ++
+          s!"    {nsName}.coldError bs\n"
+      let entry :=
+        s!"def {fnName} (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
+        s!"  let len := bs.usize\n" ++
+        runStart
+      (cold, entry)
   let fullSrc :=
     s!"namespace {nsName}\n\n" ++
     lutDefs ++ "\n" ++
     s!"mutual\n{mutualBody}end\n\n" ++
-    s!"@[noinline] def coldError (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
-    s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
-    s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
-    s!"  | Except.ok cl =>\n" ++
-    s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
-    s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
-    s!"    | Except.ok cg =>\n" ++
-    s!"      Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs\n\n" ++
+    coldDecl ++
     s!"end {nsName}\n\n" ++
-    s!"def {fnName} (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
-    s!"  let len := bs.usize\n" ++
-    runStart
+    entryDecl
   (fullSrc, totalStates)
 
 -- ---------------------------------------------------------------------------
@@ -1373,16 +1417,8 @@ private def ppFull (e : Expr) : MetaM String := do
     let fmt ← PrettyPrinter.ppExpr e
     return fmt.pretty
 
-/--
-Staged parser compilation command:
-```lean
-compile_parser parseArith (arithLexer, arithGrammar)
-```
-Statically verifies lexer non-nullability and grammar unambiguity at compile time,
-normalizes to DGNF, fuses lexer and parser, and generates a specialized native
-Lean 4 parser `parseArith : ByteArray → Except Lasp.ParseError α`.
--/
-elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : command => do
+private def elabCompileParser (prefixMode : Bool) (name : Ident) (lexTerm gramTerm : Term) :
+    CommandElabM Unit := do
   let (plan, startTySrc, lexSrc, gramSrc) ← liftTermElabM do
     let planCall ← elabTerm (← `(Lasp.Codegen.buildPlan $lexTerm $gramTerm)) none
     synthesizeSyntheticMVarsNoPostponing
@@ -1403,7 +1439,7 @@ elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : com
     | .ok plan =>
       return (plan, startTySrc, lexSrc, gramSrc)
   let fnName := name.getId.toString
-  let (src, dfaStates) := generateParserSource fnName lexSrc gramSrc startTySrc plan
+  let (src, dfaStates) := generateParserSource fnName lexSrc gramSrc startTySrc plan prefixMode
   trace[lasp.codegen] "Generated `{fnName}`: {plan.dgnfStats.ntCount} NTs, {plan.dgnfStats.loopCount} loops, {dfaStates} DFA states\n{src}"
   let inputCtx := Parser.mkInputContext src s!"<lasp:{fnName}>"
   let mut ps : Parser.ModuleParserState := {}
@@ -1424,6 +1460,30 @@ elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : com
     elabCommand cmd
     ps := ps'
     msgs := msgs'
+
+/--
+Staged parser compilation command:
+```lean
+compile_parser parseArith (arithLexer, arithGrammar)
+```
+Statically verifies lexer non-nullability and grammar unambiguity at compile time,
+normalizes to DGNF, fuses lexer and parser, and generates a specialized native
+Lean 4 parser `parseArith : ByteArray → Except Lasp.ParseError α`.
+-/
+elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : command =>
+  elabCompileParser false name lexTerm gramTerm
+
+/--
+Staged prefix parser compilation command:
+```lean
+compile_prefix_parser parseHttpHead (httpLexer, httpHeadGrammar)
+```
+Generates `parseHttpHead (bs : ByteArray) (startPos : USize := 0) : Except Lasp.ParseError (α × USize)`,
+parsing a prefix starting at `startPos` and returning the parsed value along with the
+new cursor offset without requiring `eof` (ideal for HTTP heads, NDJSON streams, etc.).
+-/
+elab "compile_prefix_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : command =>
+  elabCompileParser true name lexTerm gramTerm
 
 end CommandElab
 

@@ -73,6 +73,57 @@ def mkAsciiNibbleLut (w0 w1 : UInt64) : { tbl : ByteArray // tbl.size = 16 } :=
 @[inline] def sliceBytes (bs : ByteArray) (start stop : USize) : ByteArray :=
   bs.extract start.toNat stop.toNat
 
+/-- Zero-copy borrowed view into a `ByteArray` slice `[start, stop)`. -/
+structure ByteSpan where
+  bs    : ByteArray
+  start : USize
+  stop  : USize
+
+/-- Direct `ByteArray` slice `[start, stop)` → `String` conversion (single allocation,
+    no intermediate `ByteArray`). Callers must ensure `[start, stop)` is valid UTF-8
+    (e.g., validated by the lexer DFA using `Regex.utf8NonAscii` / ASCII byte sets). -/
+@[extern "lasp_bytes_to_string"]
+def sliceToStringUnchecked (bs : @& ByteArray) (start stop : USize) : String :=
+  String.fromUTF8! (bs.extract start.toNat stop.toNat)
+
+/-- SIMD-accelerated check for whether byte `needle` appears in `bs[start..stop)`. -/
+@[extern "lasp_span_contains_byte"]
+def spanContainsByte (bs : @& ByteArray) (start stop : USize) (needle : UInt8) : Bool :=
+  let e := min stop.toNat bs.size
+  go e (Nat.min_le_right _ _) start.toNat
+where
+  go (e : Nat) (he : e ≤ bs.size) (i : Nat) : Bool :=
+    if h : i < e then
+      if bs[i]'(Nat.lt_of_lt_of_le h he) == needle then true
+      else go e he (i + 1)
+    else false
+  termination_by e - i
+
+namespace ByteSpan
+
+@[inline] def empty : ByteSpan := ⟨ByteArray.empty, 0, 0⟩
+
+@[inline] def size (s : ByteSpan) : USize :=
+  if s.start <= s.stop then s.stop - s.start else 0
+
+@[inline] def extract (s : ByteSpan) : ByteArray :=
+  s.bs.extract s.start.toNat s.stop.toNat
+
+@[inline] def toStringUnchecked (s : ByteSpan) : String :=
+  sliceToStringUnchecked s.bs s.start s.stop
+
+/-- Extract `[start + trimL, stop - trimR)` directly as a `String` (ideal for quoted tokens). -/
+@[inline] def toSubStringUnchecked (s : ByteSpan) (trimL trimR : USize) : String :=
+  if s.start + trimL <= s.stop && trimR <= s.stop - (s.start + trimL) then
+    sliceToStringUnchecked s.bs (s.start + trimL) (s.stop - trimR)
+  else
+    ""
+
+@[inline] def containsByte (s : ByteSpan) (needle : UInt8) : Bool :=
+  spanContainsByte s.bs s.start s.stop needle
+
+end ByteSpan
+
 /-- Unsigned ASCII base-10 integer parser over `[start, stop)` (inlined, 1-3 digit unrolled). -/
 @[inline] def parseAsciiIntFast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (start stop : USize) : Int :=

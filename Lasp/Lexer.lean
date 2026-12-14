@@ -2,6 +2,7 @@ import Lasp.Regex
 import Lasp.Proofs.Regex
 import Lasp.Action
 import Lasp.Token
+import Lasp.Runtime
 
 /-!
 # Lasp.Lexer
@@ -20,6 +21,7 @@ inductive LexAction (arr : Type → Type → Type) (S : Type) (Tok : Type) (Payl
   | emitConst (t : Tok) (val : arr Unit (Payload t))
   | emitSlice (t : Tok) (h : Payload t = S := by rfl)
   | emitWith (t : Tok) (f : arr S (Payload t))
+  | emitWithSpan (t : Tok) (f : arr Runtime.ByteSpan (Payload t))
   | emitInt (t : Tok) (h : Payload t = Int := by rfl)
 
 /-- A single lexer rule pairing a regex with its action. -/
@@ -176,6 +178,11 @@ def emitSlice (t : Tok) (h : Payload t = S := by rfl) : LexAction arr S Tok Payl
 
 def emitWith (t : Tok) (f : arr S (Payload t)) : LexAction arr S Tok Payload :=
   .emitWith t f
+
+/-- Zero-copy slice decoder receiving a `Runtime.ByteSpan` `(bs, start, stop)` without
+    allocating an intermediate `ByteArray`. -/
+def emitWithSpan (t : Tok) (f : arr Runtime.ByteSpan (Payload t)) : LexAction arr S Tok Payload :=
+  .emitWithSpan t f
 
 def emitInt (t : Tok) (h : Payload t = Int := by rfl) : LexAction arr S Tok Payload :=
   .emitInt t h

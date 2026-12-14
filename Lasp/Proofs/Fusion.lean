@@ -346,6 +346,14 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
       subst hfp; subst ht
       exact ⟨rfl, rfl, rfl, rfl⟩
     · cases h
+  | emitWithSpan t' f =>
+    simp only [Fusion.matchCanonRule] at h
+    split at h
+    · rename_i ht
+      injection h with hfp
+      subst hfp; subst ht
+      exact ⟨rfl, rfl, rfl, rfl⟩
+    · cases h
   | emitInt t' hEq =>
     simp only [Fusion.matchCanonRule] at h
     split at h
@@ -384,6 +392,10 @@ private theorem matchCanonRule_of_ruleToken [DecidableEq Tok]
   | emitWith t' f =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
     refine ⟨⟨reg, hNN, Payload t', .withFn f, tailSeq⟩, ?_, rfl, rfl, rfl⟩
+    simp [Fusion.matchCanonRule]
+  | emitWithSpan t' f =>
+    simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
+    refine ⟨⟨reg, hNN, Payload t', .withSpan f, tailSeq⟩, ?_, rfl, rfl, rfl⟩
     simp [Fusion.matchCanonRule]
   | emitInt t' hEq =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
