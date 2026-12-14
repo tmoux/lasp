@@ -248,21 +248,25 @@ def synthesizePred (s : ByteSet) : ByteSetPred :=
         | some p => p
         | none => .lut s
 
+/-- Exact 8-bit low-nibble column for the 16-byte ASCII nibble LUT (`lo < 16`). -/
+@[inline] def asciiNibbleEntry (s : ByteSet) (lo : UInt8) : UInt8 :=
+  (if s.mem lo then 1 else 0) |||
+  (if s.mem (16 + lo) then 2 else 0) |||
+  (if s.mem (32 + lo) then 4 else 0) |||
+  (if s.mem (48 + lo) then 8 else 0) |||
+  (if s.mem (64 + lo) then 16 else 0) |||
+  (if s.mem (80 + lo) then 32 else 0) |||
+  (if s.mem (96 + lo) then 64 else 0) |||
+  (if s.mem (112 + lo) then 128 else 0)
+
 /--
 Build an exact 16-byte low-nibble bitmask table for any ASCII-only `ByteSet` (`b < 128`).
 For byte `b < 128`, let `lo = b &&& 0x0F` and `hi = b >>> 4` (so `hi ∈ [0, 7]`).
 Then `b ∈ s ↔ (tbl[lo] &&& (1 <<< hi)) != 0`.
 This matches the x86 AVX2 `vpshufb` nibble-LUT SIMD kernel directly.
 -/
-def buildAsciiNibbleLut (s : ByteSet) : ByteArray := Id.run do
-  let mut tbl := ByteArray.mk (Array.replicate 16 0)
-  for hi in [0 : 8] do
-    for lo in [0 : 16] do
-      let b := UInt8.ofNat (hi * 16 + lo)
-      if s.mem b then
-        let prev := tbl.get! lo
-        tbl := tbl.set! lo (prev ||| ((1 : UInt8) <<< UInt8.ofNat hi))
-  return tbl
+def buildAsciiNibbleLut (s : ByteSet) : ByteArray :=
+  ByteArray.mk (Array.ofFn (n := 16) fun (lo : Fin 16) => asciiNibbleEntry s (UInt8.ofNat lo.val))
 
 /-- Reference evaluator for the 16-byte ASCII nibble LUT. -/
 @[inline] def evalAsciiNibbleLut (tbl : ByteArray) (b : UInt8) : Bool :=

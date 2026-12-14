@@ -149,4 +149,41 @@ theorem synthesizePred_sound (s : ByteSet) (b : UInt8) :
           | some p => exact tryBitmask64_sound s s.toRanges p hBm b
           | none => rfl
 
+/-- Exactness of the low-nibble bitmask column for any ASCII byte (`b < 128`). -/
+theorem asciiNibbleEntry_sound (s : ByteSet) (b : UInt8) (hb : b < 128) :
+    ((asciiNibbleEntry s (b &&& 0x0F) &&& ((1 : UInt8) <<< (b >>> 4))) != 0) = s.mem b := by
+  cases s
+  unfold asciiNibbleEntry mem
+  simp only [bne]
+  bv_decide
+
+/--
+**SIMD 16-Byte ASCII Nibble-LUT Exactness Theorem**:
+For any ASCII-only `ByteSet s` (`s.isAsciiOnly = true`) and ANY byte `b : UInt8`,
+evaluating the 16-byte `vpshufb` nibble LUT (`buildAsciiNibbleLut s`) is bit-for-bit
+identical to `s.mem b`.
+-/
+theorem buildAsciiNibbleLut_sound (s : ByteSet) (hAscii : s.isAsciiOnly = true) (b : UInt8) :
+    evalAsciiNibbleLut (buildAsciiNibbleLut s) b = s.mem b := by
+  unfold evalAsciiNibbleLut
+  split
+  · rename_i hge
+    exact (isAsciiOnly_mem_false s hAscii b hge).symm
+  · rename_i hlt
+    have hb : b < 128 := by
+      have hnot : ¬ (128 ≤ b) := hlt
+      bv_decide
+    have hlo : (b &&& 0x0F).toNat < 16 := by
+      have : (b &&& 0x0F) <= 15 := by bv_decide
+      exact Nat.lt_succ_of_le this
+    have hsz : (buildAsciiNibbleLut s).size = 16 := by
+      simp only [buildAsciiNibbleLut, ByteArray.size, Array.size_ofFn]
+    have hidx : (b &&& 0x0F).toNat < (buildAsciiNibbleLut s).size := by
+      rw [hsz]; exact hlo
+    simp only [hidx, ↓reduceDIte]
+    change (((buildAsciiNibbleLut s).data[(b &&& 0x0F).toNat]'(by
+      simp only [buildAsciiNibbleLut, Array.size_ofFn]; exact hlo)) &&& ((1 : UInt8) <<< (b >>> 4)) != 0) = s.mem b
+    simp only [buildAsciiNibbleLut, Array.getElem_ofFn, UInt8.ofNat_toNat]
+    exact asciiNibbleEntry_sound s b hb
+
 end Lasp.ByteSet
