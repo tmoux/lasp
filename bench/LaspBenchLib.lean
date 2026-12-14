@@ -1,3 +1,4 @@
-import Lasp
-
-def benchPlaceholder : Nat := 0
+import LaspBenchLib.Grammars
+import LaspBenchLib.Compiled
+import LaspBenchLib.DataGen
+import LaspBenchLib.ParsecBaseline

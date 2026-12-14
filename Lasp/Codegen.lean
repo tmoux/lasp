@@ -70,7 +70,7 @@ structure PlanNT where
   skip   : Regex
   reject : Regex
   eps    : Option ActExpr
-  deriving Repr, BEq
+  deriving Repr, BEq, Inhabited
 
 structure PlanLoop where
   loopIdx : Nat
@@ -78,7 +78,7 @@ structure PlanLoop where
   prods   : List PlanProd
   skip    : Regex
   reject  : Regex
-  deriving Repr, BEq
+  deriving Repr, BEq, Inhabited
 
 structure CompiledPlan where
   startNT    : Nat
@@ -233,7 +233,7 @@ partial def render : TyDesc → String
   | .unknown => "Unit"
   | .unit => "Unit"
   | .raw s => s
-  | .prod a b => s!"({a.render} × {b.render})"
+  | .prod a b => s!"(({a.render}) × ({b.render}))"
 
 def merge (a b : TyDesc) : TyDesc :=
   match a, b with
@@ -473,7 +473,7 @@ private def renderByteSetCond (s : ByteSet) (bVar : String) : GenM String := do
     return s!"(let d := {bVar}.toUInt64 - ({base.toNat} : UInt64); d < 64 && ((({mask} : UInt64) >>> d) &&& 1) != 0)"
   | .lut sFull =>
     let lutName ← internLut sFull
-    return s!"(Lasp.Runtime.lutMem {lutName} {lutName}_size {bVar})"
+    return s!"(Lasp.Runtime.lutMem {lutName} {bVar})"
 
 /-- Render an inline self-loop advance over `ByteSet s` from `posVar`. -/
 private def renderSelfLoopAdvance (s : ByteSet) (posVar : String) : GenM String := do
@@ -674,7 +674,7 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
       match st.accept? with
       | some .skip => ("true", posAfterSelf)
       | _ => ("hasBest", "bestPos")
-    let finishExpr := s!"(if {bkExpr} then skip_s0 bs len hlen {bpExpr} false {bpExpr} else startPos)"
+    let finishExpr := s!"(if {bkExpr} then skip_s0 bs len hlen {bpExpr} false {bpExpr} {bpExpr} else startPos)"
     if st.edges.isEmpty then
       body := body ++ s!"    {finishExpr}\n"
     else
@@ -710,7 +710,7 @@ private def renderUnitDFA
   let finBody := finishFn "kind" "tokStart" "endPos" "    "
   out := out ++
     s!"  partial def {finishName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
-    s!"(tokStart : USize) (kind : USize) (endPos : USize){extraParams} : {retTyStr} :=\n{finBody}"
+    s!"(tokStart : USize) (kind : UInt32) (endPos : USize){extraParams} : {retTyStr} :=\n{finBody}"
   -- Emit each DFA state
   for st in dfa.states do
     let fnName := s!"{prefixName}_s{st.id}"
@@ -726,9 +726,9 @@ private def renderUnitDFA
       match st.accept? with
       | some k =>
         let code := acceptKindCode (some k)
-        body := body ++ s!"    {finishName} bs len hlen tokStart ({code} : USize) {posAfterSelf}{extraArgs}\n"
+        body := body ++ s!"    {finishName} bs len hlen tokStart ({code} : UInt32) {posAfterSelf}{extraArgs}\n"
       | none =>
-        let failFin := s!"{finishName} bs len hlen tokStart (0 : USize) tokStart{extraArgs}"
+        let failFin := s!"{finishName} bs len hlen tokStart (0 : UInt32) tokStart{extraArgs}"
         if st.edges.isEmpty then
           body := body ++ s!"    {failFin}\n"
         else
@@ -748,7 +748,7 @@ private def renderUnitDFA
       -- General longest-match DFA threading `(bestKind, bestPos)` in registers
       let (bkExpr, bpExpr) :=
         match st.accept? with
-        | some k => (s!"({acceptKindCode (some k)} : USize)", posAfterSelf)
+        | some k => (s!"({acceptKindCode (some k)} : UInt32)", posAfterSelf)
         | none => ("bestKind", "bestPos")
       let finCall := s!"{finishName} bs len hlen tokStart {bkExpr} {bpExpr}{extraArgs}"
       if st.edges.isEmpty then
@@ -765,7 +765,7 @@ private def renderUnitDFA
           s!"    else\n      {finCall}\n"
       out := out ++
         s!"  partial def {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
-        s!"(tokStart : USize) (bestKind : USize) (bestPos : USize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
+        s!"(tokStart : USize) (bestKind : UInt32) (bestPos : USize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
   -- Entry point for the NT or Loop
   let posInit :=
     if useSharedSkip then "    let pos := skipWs bs len hlen pos\n" else ""
@@ -773,7 +773,7 @@ private def renderUnitDFA
     if !dfa.needsLongestMatch then
       s!"    {prefixName}_s0 bs len hlen pos pos{extraArgs}\n"
     else
-      s!"    {prefixName}_s0 bs len hlen pos (0 : USize) pos pos{extraArgs}\n"
+      s!"    {prefixName}_s0 bs len hlen pos (0 : UInt32) pos pos{extraArgs}\n"
   out := out ++
     s!"  partial def {prefixName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize){extraParams} : {retTyStr} :=\n" ++
     posInit ++ entryCall
@@ -785,14 +785,59 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
   let (ntTys, loopAccTys) := inferPlanTypes plan startTySrc
   let nsName := s!"LaspGen_{fnName}"
   let skipFB := firstBytes plan.skipRegex
+  -- Compute reachable NTs and Loops from `plan.startNT` to avoid emitting dead states
+  let (reachNTs, reachLoops) : Array Bool × Array Bool := Id.run do
+    let mut rN := Array.replicate plan.nts.size false
+    let mut rL := Array.replicate plan.loops.size false
+    let mut qN : Array Nat := #[plan.startNT]
+    let mut qL : Array Nat := #[]
+    if plan.startNT < rN.size then
+      rN := rN.set! plan.startNT true
+    let mut headN := 0
+    let mut headL := 0
+    while headN < qN.size || headL < qL.size do
+      while headN < qN.size do
+        let nid := qN[headN]!
+        headN := headN + 1
+        let nt := plan.nts[nid]!
+        for prod in nt.prods do
+          for step in prod.seq do
+            match step with
+            | .consNT sub =>
+              if sub < rN.size && !rN[sub]! then
+                rN := rN.set! sub true
+                qN := qN.push sub
+            | .callLoop lid =>
+              if lid < rL.size && !rL[lid]! then
+                rL := rL.set! lid true
+                qL := qL.push lid
+            | .map _ => pure ()
+      while headL < qL.size do
+        let lid := qL[headL]!
+        headL := headL + 1
+        let l := plan.loops[lid]!
+        for prod in l.prods do
+          for step in prod.seq do
+            match step with
+            | .consNT sub =>
+              if sub < rN.size && !rN[sub]! then
+                rN := rN.set! sub true
+                qN := qN.push sub
+            | .callLoop lid2 =>
+              if lid2 < rL.size && !rL[lid2]! then
+                rL := rL.set! lid2 true
+                qL := qL.push lid2
+            | .map _ => pure ()
+    return (rN, rL)
   let genAction : GenM (String × Nat) := do
     let mut totalStates := 0
     let mut mutualBody := ""
     -- 1. Shared skipWs helper
     let skipSrc ← renderSkipDFA plan.skipRegex
     mutualBody := mutualBody ++ skipSrc
-    -- 2. All NTs
+    -- 2. Reachable NTs only
     for nt in plan.nts do
+      if !reachNTs[nt.ntIdx]! then continue
       let prodRegexes := nt.prods.map (·.regex)
       let nonSkipAll := prodRegexes.foldl Regex.mkAlt nt.reject
       let canFactorSkip :=
@@ -810,8 +855,9 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
         (renderNTFinish ntTys nt retUnit canFactorSkip)
         canFactorSkip
       mutualBody := mutualBody ++ ntSrc
-    -- 3. All Loops
+    -- 3. Reachable Loops only
     for l in plan.loops do
+      if !reachLoops[l.loopIdx]! then continue
       let prodRegexes := l.prods.map (·.regex)
       let nonSkipAll := prodRegexes.foldl Regex.mkAlt l.reject
       let canFactorSkip :=
@@ -829,15 +875,11 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       mutualBody := mutualBody ++ loopSrc
     return (mutualBody, totalStates)
   let ((mutualBody, totalStates), lutSt) := genAction.run {}
-  -- Emit static 256-byte LUT tables (each with a kernel-checked `size = 256` proof!)
+  -- Emit static 256-byte LUT tables via `mkLut256` (O(1) kernel check)
   let lutDefs := Id.run do
     let mut s := ""
     for (name, bset) in lutSt.luts do
-      let elems := (List.range 256).map fun i =>
-        if bset.mem (UInt8.ofNat i) then "1" else "0"
-      let arrLit := String.intercalate "," elems
-      s := s ++ s!"private def {name} : ByteArray := ByteArray.mk #[{arrLit}]\n"
-      s := s ++ s!"private theorem {name}_size : {name}.size = 256 := rfl\n"
+      s := s ++ s!"private def {name} : \{ b : ByteArray // b.size = 256 } := Lasp.Runtime.mkLut256 ({bset.w0} : UInt64) ({bset.w1} : UInt64) ({bset.w2} : UInt64) ({bset.w3} : UInt64)\n"
     return s
   let startUnit := ntTys[plan.startNT]! == .unit
   let runStart :=
@@ -846,7 +888,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       s!"  if endPos <= len then\n" ++
       s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
       s!"    if finalPos == len then Except.ok ()\n" ++
-      s!"    else Except.error (Lasp.ParseError.make bs finalPos [Lasp.ErrorItem.eof])\n" ++
+      s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
       s!"  else\n" ++
       s!"    {nsName}.coldError bs\n"
     else
@@ -854,7 +896,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       s!"  | Lasp.Runtime.ParseRes.ok endPos val =>\n" ++
       s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
       s!"    if finalPos == len then Except.ok val\n" ++
-      s!"    else Except.error (Lasp.ParseError.make bs finalPos [Lasp.ErrorItem.eof])\n" ++
+      s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
       s!"  | Lasp.Runtime.ParseRes.err =>\n" ++
       s!"    {nsName}.coldError bs\n"
   let fullSrc :=
@@ -907,18 +949,14 @@ Lean 4 parser `parseArith : ByteArray → Except Lasp.ParseError α`.
 -/
 elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : command => do
   let (plan, startTySrc, lexSrc, gramSrc) ← liftTermElabM do
-    let lexExpr ← elabTerm lexTerm none
-    let gramExpr ← elabTerm gramTerm none
+    let planCall ← elabTerm (← `(Lasp.Codegen.buildPlan $lexTerm $gramTerm)) none
     synthesizeSyntheticMVarsNoPostponing
-    let lexExpr ← instantiateMVars lexExpr
-    let gramExpr ← instantiateMVars gramExpr
-    -- Extract the result type α from `gramExpr : Hoas [] SAct Tok Payload α`
-    let planCall ← mkAppM ``buildPlan #[lexExpr, gramExpr]
     let planCall ← instantiateMVars planCall
-    -- Infer `α` from the arguments of `buildPlan`
-    let args := planCall.getAppArgs
     -- buildPlan args: Tok, DecidableEq, TokenName, Payload, α, lex, g
+    let args := planCall.getAppArgs
     let αExpr := args[4]!
+    let lexExpr := args[5]!
+    let gramExpr := args[6]!
     let startTySrc ← ppFull αExpr
     let lexSrc ← ppFull lexExpr
     let gramSrc ← ppFull gramExpr

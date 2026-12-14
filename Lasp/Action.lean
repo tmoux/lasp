@@ -61,15 +61,16 @@ partial def applySrc (e : ActExpr) (arg : String) : String :=
   | .const s ty =>
     if ty.isEmpty then s!"({s})" else s!"(({s}) : {ty})"
   | .comp f g =>
-    if !f.usesArg then applySrc f "()"
-    else applySrc f (applySrc g arg)
+    applySrc f (applySrc g arg)
   | .pair f g => s!"({applySrc f arg}, {applySrc g arg})"
   | .fst => s!"({arg}).1"
   | .snd => s!"({arg}).2"
   | .app => s!"(({arg}).1 ({arg}).2)"
-  | .raw s u _ _ =>
-    if !u then s!"(({s}) ())"
-    else s!"(({s}) ({arg}))"
+  | .raw s _ domTy codTy =>
+    let fnSrc :=
+      if !domTy.isEmpty && !codTy.isEmpty then s!"(({s}) : ({domTy}) → ({codTy}))"
+      else s!"({s})"
+    s!"({fnSrc} ({arg}))"
 
 end ActExpr
 
@@ -140,6 +141,7 @@ private def exprToFullyQualifiedSrc (e : Expr) : MetaM String := do
   withOptions (fun opts =>
     opts
       |>.setBool `pp.fullNames true
+      |>.setBool `pp.funBinderTypes true
       |>.setBool `pp.explicit false
       |>.setBool `pp.universes false
       |>.setBool `pp.notation true) do
@@ -151,7 +153,7 @@ private def exprToFullyQualifiedSrc (e : Expr) : MetaM String := do
 Lean typechecks `e` at the grammar definition site AND captures its
 fully-qualified source representation for zero-overhead staged codegen.
 -/
-elab "act%" t:term : term <= expectedType => do
+elab "act%" t:term:max : term <= expectedType => do
   -- Extract expected function type α → β if available
   let ty ← whnf expectedType
   let fnExpected? :=
@@ -185,7 +187,7 @@ elab "act%" t:term : term <= expectedType => do
 `const% e` builds a constant staged `SAct Unit β` from any Lean value `e : β`.
 Automatically marks `usesArg := false` so fused lexers elide payload slicing!
 -/
-elab "const%" t:term : term <= expectedType => do
+elab "const%" t:term:max : term <= expectedType => do
   let ty ← whnf expectedType
   let valExpected? :=
     if ty.isAppOfArity ``SAct 2 then

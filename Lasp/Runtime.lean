@@ -17,6 +17,8 @@ inductive ParseRes (α : Type) where
   | err
   | ok (pos : USize) (val : α)
 
+instance : Inhabited (ParseRes α) := ⟨.err⟩
+
 /-- Sentinel failure offset (`len + 1`, strictly greater than `len`). -/
 @[inline] def failPos (len : USize) : USize := len + 1
 
@@ -40,10 +42,18 @@ theorem usize_toNat_add_one {a b : USize} (h : a < b) : (a + 1).toNat = a.toNat 
     simp only [ByteArray.usize, USize.toNat_ofNat'] at h1
     exact Nat.lt_of_lt_of_le h1 (Nat.mod_le _ _))
 
+/-- Build a 256-byte LUT with an erased proof `tbl.size = 256` directly from a 4-word `ByteSet`
+    (O(1) compile-time kernel cost — avoids 256-element literal `rfl` recursion depth). -/
+def mkLut256 (w0 w1 w2 w3 : UInt64) : { tbl : ByteArray // tbl.size = 256 } :=
+  let s : Lasp.ByteSet := ⟨w0, w1, w2, w3⟩
+  let arr := Array.ofFn (n := 256) fun (i : Fin 256) =>
+    if s.mem (UInt8.ofNat i.val) then (1 : UInt8) else (0 : UInt8)
+  ⟨ByteArray.mk arr, by simp [arr, ByteArray.size]⟩
+
 /-- Zero-overhead 256-byte LUT lookup (`tbl.size = 256` erased proof). -/
-@[inline] def lutMem (tbl : ByteArray) (htbl : tbl.size = 256) (b : UInt8) : Bool :=
-  (tbl.uget b.toUSize (by
-    rw [htbl]
+@[inline] def lutMem (tbl : { b : ByteArray // b.size = 256 }) (b : UInt8) : Bool :=
+  (tbl.val.uget b.toUSize (by
+    rw [tbl.property]
     simpa using b.toNat_lt)) != 0
 
 /-- Slice `bs[start..stop)` as a `ByteArray`. -/
