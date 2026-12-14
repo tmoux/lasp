@@ -1033,17 +1033,17 @@ private def renderUnitDFA
           deg := deg.set! dst (deg[dst]! + 1)
     return deg
 
-  let rec followChain (cur : Nat) (fuel : Nat) (acc : List (UInt8 × Nat)) : List (UInt8 × Nat) × Nat :=
-    match fuel with
+  let rec followChain (cur : Nat) (maxLen : Nat) (acc : List (UInt8 × Nat)) : List (UInt8 × Nat) × Nat :=
+    match maxLen with
     | 0 => (acc.reverse, cur)
-    | f + 1 =>
+    | n + 1 =>
       let stC := dfa.states[cur]!
       if cur > 0 && stC.accept?.isNone && stC.selfLoop.isNone && inDeg[cur]! == 1 then
         match stC.edges with
         | [(s, nxt)] =>
           if nxt != cur then
             match s.toList with
-            | [c] => followChain nxt f ((c, cur) :: acc)
+            | [c] => followChain nxt n ((c, cur) :: acc)
             | _ => (acc.reverse, cur)
           else (acc.reverse, cur)
         | _ => (acc.reverse, cur)
@@ -1406,23 +1406,24 @@ elab "compile_parser " name:ident " (" lexTerm:term ", " gramTerm:term ")" : com
   let (src, dfaStates) := generateParserSource fnName lexSrc gramSrc startTySrc plan
   trace[lasp.codegen] "Generated `{fnName}`: {plan.dgnfStats.ntCount} NTs, {plan.dgnfStats.loopCount} loops, {dfaStates} DFA states\n{src}"
   let inputCtx := Parser.mkInputContext src s!"<lasp:{fnName}>"
-  let rec elabAll (ps : Parser.ModuleParserState) (msgs : MessageLog) (fuel : Nat) : CommandElabM Unit := do
-    match fuel with
-    | 0 => throwError "lasp compile_parser: internal parser loop limit exceeded"
-    | f + 1 =>
-      let env ← getEnv
-      let pmctx : Parser.ParserModuleContext := { env, options := ← getOptions }
-      let (cmd, ps', msgs') := Parser.parseCommand inputCtx pmctx ps msgs
-      if msgs'.hasErrors then
-        let mut errText := ""
-        for m in msgs'.toList do
-          errText := errText ++ (← m.toString) ++ "\n"
-        throwError "lasp compile_parser: internal codegen syntax error:\n{errText}\n--- generated source ---\n{src}"
-      if Parser.isTerminalCommand cmd then
-        return ()
-      elabCommand cmd
-      elabAll ps' msgs' f
-  elabAll {} {} 128
+  let mut ps : Parser.ModuleParserState := {}
+  let mut msgs : MessageLog := {}
+  repeat
+    let env ← getEnv
+    let pmctx : Parser.ParserModuleContext := { env, options := ← getOptions }
+    let (cmd, ps', msgs') := Parser.parseCommand inputCtx pmctx ps msgs
+    if msgs'.hasErrors then
+      let mut errText := ""
+      for m in msgs'.toList do
+        errText := errText ++ (← m.toString) ++ "\n"
+      throwError "lasp compile_parser: internal codegen syntax error:\n{errText}\n--- generated source ---\n{src}"
+    if Parser.isTerminalCommand cmd then
+      break
+    if ps'.pos ≤ ps.pos then
+      throwError "lasp compile_parser: internal parser failed to advance at byte {ps.pos.byteIdx}"
+    elabCommand cmd
+    ps := ps'
+    msgs := msgs'
 
 end CommandElab
 

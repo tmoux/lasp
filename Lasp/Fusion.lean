@@ -114,18 +114,22 @@ private def canExtend (r : Regex) : Bool :=
 Returns `true` iff some string matched by `rAcc` is a proper prefix of a string
 matched by `rOther`. When `false`, `rOther` can be safely omitted from a fused
 nonterminal without affecting longest-match semantics.
+
+`maxStates` is a conservative compile-time BFS budget: if the product automaton
+exceeds `maxStates` reachable derivative pairs, we return `true` (safely keeping
+`rOther` in the reject set rather than spending unbounded compile time).
 -/
-def hasPrefixConflict (rAcc rOther : Regex) (fuel : Nat := 1024) : Bool :=
+def hasPrefixConflict (rAcc rOther : Regex) (maxStates : Nat := 1024) : Bool :=
   if rAcc == .bot || rOther == .bot then false
-  else bfs fuel [(rAcc, rOther)] [(rAcc, rOther)]
+  else bfs maxStates [(rAcc, rOther)] [(rAcc, rOther)]
 where
-  bfs (fuel : Nat) (queue : List (Regex × Regex)) (seen : List (Regex × Regex)) : Bool :=
-    match fuel, queue with
-    | 0, _ => true -- conservative fallback if fuel exhausted
+  bfs (budget : Nat) (queue : List (Regex × Regex)) (seen : List (Regex × Regex)) : Bool :=
+    match budget, queue with
+    | 0, _ => true -- conservative fallback if state budget exhausted
     | _, [] => false
-    | f + 1, (rA, rO) :: qs =>
+    | b + 1, (rA, rO) :: qs =>
       if rA == .bot || rO == .bot then
-        bfs f qs seen
+        bfs b qs seen
       else if rA.nullable && canExtend rO then
         true
       else
@@ -134,7 +138,7 @@ where
           cls.firstByte.map fun b => (rA.deriv b, rO.deriv b)
         let fresh := nexts.filter fun st =>
           st.1 != .bot && st.2 != .bot && !seen.contains st
-        bfs f (qs ++ fresh) (fresh ++ seen)
+        bfs b (qs ++ fresh) (fresh ++ seen)
 
 -- ---------------------------------------------------------------------------
 -- Lexer–Parser Fusion (`flap` Fig. 6)
@@ -346,16 +350,15 @@ private def extractPayload (bs : ByteArray) (startPos endPos : Nat) :
   | _, .withFn f => f.fn (bs.extract startPos endPos)
   | _, .int => Lexer.parseAsciiInt bs startPos endPos
 
-/-- Unstaged fused interpreter over `ByteArray` (used for differential testing
-    against the compiled staged parsers). -/
+/-- Unstaged fused interpreter over `ByteArray` (zero-fuel well-founded recursion,
+    used for cold-path diagnostics and differential testing against compiled parsers). -/
 def interpFused (fg : FusedGrammar SAct ByteArray α) (bs : ByteArray) :
     Except ParseError α :=
-  let fuel := bs.size * 64 + 1024
-  match parseNT fuel fg.start 0 with
+  match parseNT fg.start 0 with
   | .error err => .error err
-  | .ok (val, pos) =>
+  | .ok ⟨(val, pos), _⟩ =>
     -- Consume any trailing skip tokens
-    let endPos := consumeTrailingSkip fuel pos
+    let endPos := consumeTrailingSkip pos
     if endPos == bs.size then
       .ok val
     else
@@ -365,80 +368,115 @@ where
     let items := if h : errId < fg.errorTable.size then fg.errorTable[errId] else []
     ParseError.make bs pos items
 
-  consumeTrailingSkip (fuel : Nat) (pos : Nat) : Nat :=
+  consumeTrailingSkip (pos : Nat) : Nat :=
     if fg.skipRegex == .bot then pos
     else
-      match fuel with
-      | 0 => pos
-      | f + 1 =>
-        match longestMatch bs pos #[] fg.skipRegex .bot with
-        | .skip nextPos =>
-          if nextPos > pos then consumeTrailingSkip f nextPos else pos
-        | _ => pos
-
-  parseNT (fuel : Nat) {r : Type} (nid : Idx fg.ntSig r) (pos : Nat) :
-      Except ParseError (r × Nat) :=
-    match fuel with
-    | 0 => .error (ParseError.make bs pos [])
-    | f + 1 =>
-      let d := HList.lookup nid fg.nts
-      let prodRegexes := (d.prods.map (·.regex)).toArray
-      match longestMatch bs pos prodRegexes d.skip d.reject with
+      match longestMatch bs pos #[] fg.skipRegex .bot with
       | .skip nextPos =>
-        if nextPos > pos then parseNT f nid nextPos
-        else .error (mkErr d.errorId pos)
-      | .prod idx nextPos =>
+        if h : pos < nextPos ∧ nextPos ≤ bs.size then consumeTrailingSkip nextPos else pos
+      | _ => pos
+  termination_by bs.size - pos
+  decreasing_by omega
+
+  parseNT {r : Type} (nid : Idx fg.ntSig r) (pos : Nat) :
+      Except ParseError { res : r × Nat // pos ≤ res.2 } :=
+    let d := HList.lookup nid fg.nts
+    let prodRegexes := (d.prods.map (·.regex)).toArray
+    match longestMatch bs pos prodRegexes d.skip d.reject with
+    | .skip nextPos =>
+      if h : pos < nextPos ∧ nextPos ≤ bs.size then
+        (parseNT nid nextPos).map fun ⟨res, hLe⟩ =>
+          ⟨res, Nat.le_trans (Nat.le_of_lt h.1) hLe⟩
+      else
+        .error (mkErr d.errorId pos)
+    | .prod idx nextPos =>
+      if h : pos < nextPos ∧ nextPos ≤ bs.size then
         match d.prods[idx]? with
         | some fp =>
           let v := extractPayload bs pos nextPos fp.payload
-          runSeq f fp.seq v nextPos
+          (runSeq fp.seq v nextPos).map fun ⟨res, hLe⟩ =>
+            ⟨res, Nat.le_trans (Nat.le_of_lt h.1) hLe⟩
         | none => .error (mkErr d.errorId pos)
-      | .reject _ | .none =>
-        match d.eps with
-        | some epsFn => .ok (epsFn.fn (), pos)
-        | none => .error (mkErr d.errorId pos)
+      else
+        .error (mkErr d.errorId pos)
+    | .reject _ | .none =>
+      match d.eps with
+      | some epsFn => .ok ⟨(epsFn.fn (), pos), Nat.le_refl _⟩
+      | none => .error (mkErr d.errorId pos)
+  termination_by (bs.size - pos, 0, 0)
+  decreasing_by
+    · simp_wf; exact Prod.Lex.left _ _ (by omega)
+    · simp_wf; exact Prod.Lex.left _ _ (by omega)
 
-  parseLoop (fuel : Nat) {acc : Type} (lid : Idx fg.loopSig acc) (cur : acc) (pos : Nat) :
-      Except ParseError (acc × Nat) :=
-    match fuel with
-    | 0 => .error (ParseError.make bs pos [])
-    | f + 1 =>
-      let d := HList.lookup lid fg.loops
-      let prodRegexes := (d.prods.map (·.regex)).toArray
-      match longestMatch bs pos prodRegexes d.skip d.reject with
-      | .skip nextPos =>
-        if nextPos > pos then parseLoop f lid cur nextPos
-        else .ok (cur, pos)
-      | .prod idx nextPos =>
+  parseLoop {acc : Type} (lid : Idx fg.loopSig acc) (cur : acc) (pos : Nat) :
+      Except ParseError { res : acc × Nat // pos ≤ res.2 } :=
+    let d := HList.lookup lid fg.loops
+    let prodRegexes := (d.prods.map (·.regex)).toArray
+    match longestMatch bs pos prodRegexes d.skip d.reject with
+    | .skip nextPos =>
+      if h : pos < nextPos ∧ nextPos ≤ bs.size then
+        (parseLoop lid cur nextPos).map fun ⟨res, hLe⟩ =>
+          ⟨res, Nat.le_trans (Nat.le_of_lt h.1) hLe⟩
+      else
+        .ok ⟨(cur, pos), Nat.le_refl _⟩
+    | .prod idx nextPos =>
+      if h : pos < nextPos ∧ nextPos ≤ bs.size then
         match d.prods[idx]? with
         | some fp =>
           let v := extractPayload bs pos nextPos fp.payload
-          match runSeq f fp.seq v nextPos with
+          match runSeq fp.seq v nextPos with
           | .error e => .error e
-          | .ok (item, pos') => parseLoop f lid (d.step.fn (cur, item)) pos'
-        | none => .ok (cur, pos)
-      | .reject _ | .none =>
-        .ok (cur, pos)
+          | .ok ⟨(item, pos'), hLe⟩ =>
+            (parseLoop lid (d.step.fn (cur, item)) pos').map fun ⟨res, hLe2⟩ =>
+              ⟨res, Nat.le_trans (Nat.le_trans (Nat.le_of_lt h.1) hLe) hLe2⟩
+        | none => .ok ⟨(cur, pos), Nat.le_refl _⟩
+      else
+        .ok ⟨(cur, pos), Nat.le_refl _⟩
+    | .reject _ | .none =>
+      .ok ⟨(cur, pos), Nat.le_refl _⟩
+  termination_by (bs.size - pos, 0, 0)
+  decreasing_by
+    · simp_wf; exact Prod.Lex.left _ _ (by omega)
+    · simp_wf; exact Prod.Lex.left _ _ (by omega)
+    · simp_wf; dsimp only at hLe; exact Prod.Lex.left _ _ (by omega)
 
-  runSeq (fuel : Nat) {x r : Type} :
-      NTSeq fg.ntSig fg.loopSig SAct x r → x → Nat → Except ParseError (r × Nat)
-    | .nil, v, pos => .ok (v, pos)
+  runSeq {x r : Type} :
+      (seq : NTSeq fg.ntSig fg.loopSig SAct x r) → x → (pos : Nat) →
+      Except ParseError { res : r × Nat // pos ≤ res.2 }
+    | .nil, v, pos => .ok ⟨(v, pos), Nat.le_refl _⟩
     | .cons nid rest, v, pos =>
-      match fuel with
-      | 0 => .error (ParseError.make bs pos [])
-      | f + 1 =>
-        match parseNT f nid pos with
-        | .error e => .error e
-        | .ok (xVal, pos') => runSeq f rest (v, xVal) pos'
+      match parseNT nid pos with
+      | .error e => .error e
+      | .ok ⟨(xVal, pos'), hLe⟩ =>
+        (runSeq rest (v, xVal) pos').map fun ⟨res, hLe2⟩ =>
+          ⟨res, Nat.le_trans hLe hLe2⟩
     | .map fn rest, v, pos =>
-      runSeq fuel rest (fn.fn v) pos
+      runSeq rest (fn.fn v) pos
     | .loop lid rest, v, pos =>
-      match fuel with
-      | 0 => .error (ParseError.make bs pos [])
-      | f + 1 =>
-        match parseLoop f lid v pos with
-        | .error e => .error e
-        | .ok (v', pos') => runSeq f rest v' pos'
+      match parseLoop lid v pos with
+      | .error e => .error e
+      | .ok ⟨(v', pos'), hLe⟩ =>
+        (runSeq rest v' pos').map fun ⟨res, hLe2⟩ =>
+          ⟨res, Nat.le_trans hLe hLe2⟩
+  termination_by seq _ pos => (bs.size - pos, 1, seq.length)
+  decreasing_by
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.left _ _ (by omega))
+    · simp_wf
+      dsimp only at hLe
+      by_cases hLt : bs.size - pos' < bs.size - pos
+      · exact Prod.Lex.left _ _ hLt
+      · have hEq : bs.size - pos' = bs.size - pos := by omega
+        rw [hEq]
+        exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.left _ _ (by omega))
+    · simp_wf
+      dsimp only at hLe
+      by_cases hLt : bs.size - pos' < bs.size - pos
+      · exact Prod.Lex.left _ _ hLt
+      · have hEq : bs.size - pos' = bs.size - pos := by omega
+        rw [hEq]
+        exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
 
 end Fusion
 end Lasp

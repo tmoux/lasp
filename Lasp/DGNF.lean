@@ -62,6 +62,13 @@ def extractPureMap [Action arr] : NTSeq ntSig loopSig arr α β → Option (arr 
   | .cons _ _ => none
   | .loop _ _ => none
 
+/-- Number of steps in an `NTSeq`. -/
+def length : NTSeq ntSig loopSig arr α β → Nat
+  | .nil => 0
+  | .cons _ rest => rest.length + 1
+  | .map _ rest => rest.length + 1
+  | .loop _ rest => rest.length + 1
+
 /-- True iff the `NTSeq` may inspect its incoming argument `α` (dead-payload analysis). -/
 def usesInput [Action arr] : NTSeq ntSig loopSig arr α β → Bool
   | .nil => true
@@ -633,74 +640,92 @@ def validate [DecidableEq Tok] [TokenName Tok] (g : DGNF arr Tok Payload α) :
 -- Unstaged DGNF Interpreter (`flap` Fig. 8, zero `unsafeCoerce`)
 -- ---------------------------------------------------------------------------
 
-/-- Execute a closed DGNF grammar on a token list (with explicit step fuel for totality). -/
+/-- Execute a closed DGNF grammar on a token list (zero-fuel well-founded recursion). -/
 def interp [DecidableEq Tok]
     (g : DGNF (fun a b => a → b) Tok Payload α)
-    (tokens : List (TokenVal Tok Payload))
-    (fuel : Nat := tokens.length * 64 + 256) :
+    (tokens : List (TokenVal Tok Payload)) :
     Option (α × List (TokenVal Tok Payload)) :=
-  parseNT fuel g.start tokens
+  (parseNT g.start tokens).map (·.val)
 where
-  matchTerms (f : Nat) (actual : TokenVal Tok Payload) :
-      {r : Type} → List (TermProd g.ntSig g.loopSig (fun a b => a → b) Tok Payload r) →
-      Option (List (TokenVal Tok Payload) → Option (r × List (TokenVal Tok Payload)))
-    | _, [] => none
-    | _, tp :: ps =>
-      if h : tp.tok = actual.1 then
-        some (fun rest => runSeq f tp.seq (h ▸ actual.2) rest)
-      else
-        matchTerms f actual ps
+  findTerm {r : Type} (actual : TokenVal Tok Payload) :
+      List (TermProd g.ntSig g.loopSig (fun a b => a → b) Tok Payload r) →
+      Option { tp : TermProd g.ntSig g.loopSig (fun a b => a → b) Tok Payload r // tp.tok = actual.1 }
+    | [] => none
+    | tp :: ps =>
+      if h : tp.tok = actual.1 then some ⟨tp, h⟩ else findTerm actual ps
 
-  parseNT (fuel : Nat) {r : Type} (nid : Idx g.ntSig r)
-      (stream : List (TokenVal Tok Payload)) : Option (r × List (TokenVal Tok Payload)) :=
-    match fuel with
-    | 0 => none
-    | f + 1 =>
-      let d := HList.lookup nid g.nts
-      match stream with
-      | [] => d.eps.map (fun epsFn => (epsFn (), []))
-      | tokVal :: rest =>
-        match matchTerms f tokVal d.terms with
-        | some runMatched => runMatched rest
-        | none => d.eps.map (fun epsFn => (epsFn (), stream))
+  parseNT {r : Type} (nid : Idx g.ntSig r) (stream : List (TokenVal Tok Payload)) :
+      Option { res : r × List (TokenVal Tok Payload) // res.2.length ≤ stream.length } :=
+    let d := HList.lookup nid g.nts
+    match stream with
+    | [] => d.eps.map fun epsFn => ⟨(epsFn (), []), Nat.le_refl _⟩
+    | tokVal :: rest =>
+      match findTerm tokVal d.terms with
+      | some ⟨tp, h⟩ =>
+        (runSeq tp.seq (h ▸ tokVal.2) rest).map fun ⟨res, hLe⟩ =>
+          ⟨res, Nat.le_succ_of_le hLe⟩
+      | none =>
+        d.eps.map fun epsFn => ⟨(epsFn (), tokVal :: rest), Nat.le_refl _⟩
+  termination_by (stream.length, 0, 0)
 
-  parseLoop (fuel : Nat) {acc : Type} (lid : Idx g.loopSig acc) (cur : acc)
-      (stream : List (TokenVal Tok Payload)) : Option (acc × List (TokenVal Tok Payload)) :=
-    match fuel with
-    | 0 => none
-    | f + 1 =>
-      let d := HList.lookup lid g.loops
-      match stream with
-      | [] => some (cur, [])
-      | tokVal :: rest =>
-        match matchTerms f tokVal d.terms with
-        | none => some (cur, stream)
-        | some runBody =>
-          match runBody rest with
-          | none => none
-          | some (item, stream') =>
-            parseLoop f lid (d.step (cur, item)) stream'
+  parseLoop {acc : Type} (lid : Idx g.loopSig acc) (cur : acc)
+      (stream : List (TokenVal Tok Payload)) :
+      Option { res : acc × List (TokenVal Tok Payload) // res.2.length ≤ stream.length } :=
+    let d := HList.lookup lid g.loops
+    match stream with
+    | [] => some ⟨(cur, []), Nat.le_refl _⟩
+    | tokVal :: rest =>
+      match findTerm tokVal d.terms with
+      | none => some ⟨(cur, tokVal :: rest), Nat.le_refl _⟩
+      | some ⟨tp, h⟩ =>
+        match runSeq tp.seq (h ▸ tokVal.2) rest with
+        | none => none
+        | some ⟨(item, stream'), hLe⟩ =>
+          (parseLoop lid (d.step (cur, item)) stream').map fun ⟨res, hLe2⟩ =>
+            ⟨res, Nat.le_trans hLe2 (Nat.le_succ_of_le hLe)⟩
+  termination_by (stream.length, 0, 0)
+  decreasing_by
+    · simp_wf; exact Prod.Lex.left _ _ (by simp)
+    · simp_wf; exact Prod.Lex.left _ _ (Nat.lt_succ_of_le hLe)
 
-  runSeq (fuel : Nat) {x r : Type} :
-      NTSeq g.ntSig g.loopSig (fun a b => a → b) x r → x →
-      List (TokenVal Tok Payload) → Option (r × List (TokenVal Tok Payload))
-    | .nil, v, s => some (v, s)
+  runSeq {x r : Type} :
+      (seq : NTSeq g.ntSig g.loopSig (fun a b => a → b) x r) → x →
+      (s : List (TokenVal Tok Payload)) →
+      Option { res : r × List (TokenVal Tok Payload) // res.2.length ≤ s.length }
+    | .nil, v, s => some ⟨(v, s), Nat.le_refl _⟩
     | .cons nid rest, v, s =>
-      match fuel with
-      | 0 => none
-      | f + 1 =>
-        match parseNT f nid s with
-        | none => none
-        | some (xVal, s') => runSeq f rest (v, xVal) s'
+      match parseNT nid s with
+      | none => none
+      | some ⟨(xVal, s'), hLe⟩ =>
+        (runSeq rest (v, xVal) s').map fun ⟨res, hLe2⟩ =>
+          ⟨res, Nat.le_trans hLe2 hLe⟩
     | .map fn rest, v, s =>
-      runSeq fuel rest (fn v) s
+      runSeq rest (fn v) s
     | .loop lid rest, v, s =>
-      match fuel with
-      | 0 => none
-      | f + 1 =>
-        match parseLoop f lid v s with
-        | none => none
-        | some (v', s') => runSeq f rest v' s'
+      match parseLoop lid v s with
+      | none => none
+      | some ⟨(v', s'), hLe⟩ =>
+        (runSeq rest v' s').map fun ⟨res, hLe2⟩ =>
+          ⟨res, Nat.le_trans hLe2 hLe⟩
+  termination_by seq _ s => (s.length, 1, seq.length)
+  decreasing_by
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.left _ _ (by omega))
+    · simp_wf
+      dsimp only at hLe
+      by_cases hLt : s'.length < s.length
+      · exact Prod.Lex.left _ _ hLt
+      · have hEq : s'.length = s.length := by omega
+        rw [hEq]
+        exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
+    · simp_wf; exact Prod.Lex.right _ (Prod.Lex.left _ _ (by omega))
+    · simp_wf
+      dsimp only at hLe
+      by_cases hLt : s'.length < s.length
+      · exact Prod.Lex.left _ _ hLt
+      · have hEq : s'.length = s.length := by omega
+        rw [hEq]
+        exact Prod.Lex.right _ (Prod.Lex.right _ (by simp [NTSeq.length]))
 
 end DGNF
 end Lasp
