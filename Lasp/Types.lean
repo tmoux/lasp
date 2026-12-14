@@ -125,17 +125,5 @@ def tStar (t : Tp Tok) : Tp Tok :=
     flast    := TokSet.union t.flast t.first
     guarded  := t.guarded }
 
-/-- Bounded-fuel monadic fixed-point iteration (total & guaranteed to terminate). -/
-def fixpointFuel {m : Type → Type} [Monad m] {α : Type}
-    (eq : α → α → Bool) (step : α → m α) (fuel : Nat) (cur : α) : m (Option α) :=
-  match fuel with
-  | 0 => pure none
-  | n + 1 => do
-    let nxt ← step cur
-    if eq cur nxt then
-      pure (some cur)
-    else
-      fixpointFuel eq step n nxt
-
 end Tp
 end Lasp
