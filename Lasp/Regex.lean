@@ -20,7 +20,7 @@ inductive Regex where
   | star (r : Regex)
   | inter (r1 r2 : Regex)
   | compl (r : Regex)
-  deriving BEq, DecidableEq, Repr, Hashable
+  deriving BEq, DecidableEq, Repr, Hashable, Inhabited
 
 namespace Regex
 

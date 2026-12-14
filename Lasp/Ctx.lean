@@ -55,26 +55,27 @@ def liftPrefix : (pre : List Type) → Ren ctx ctx' → Ren (pre ++ ctx) (pre ++
 
 end Ren
 
-/-- Heterogeneous list indexed by a list of types `ctx : List Type`. -/
-inductive HList (f : Type → Type) : List Type → Type 1 where
+/-- Universe-polymorphic heterogeneous list indexed by a list of types `ctx : List Type`. -/
+inductive HList.{u} (f : Type → Type u) : List Type → Type (max 1 u) where
   | nil  : HList f []
   | cons : f α → HList f ctx → HList f (α :: ctx)
 
 namespace HList
 
-def lookup : Idx ctx α → HList f ctx → f α
+def lookup {f : Type → Type u} : Idx ctx α → HList f ctx → f α
   | .here, .cons x _ => x
   | .there i, .cons _ xs => lookup i xs
 
-def append : HList f xs → HList f ys → HList f (xs ++ ys)
+def append {f : Type → Type u} : HList f xs → HList f ys → HList f (xs ++ ys)
   | .nil, ys => ys
   | .cons x xs, ys => .cons x (append xs ys)
 
-def map (g : ∀ {α}, f α → h α) : HList f ctx → HList h ctx
+def map {f : Type → Type u} {h : Type → Type v} (g : ∀ {α}, f α → h α) :
+    HList f ctx → HList h ctx
   | .nil => .nil
   | .cons x xs => .cons (g x) (map g xs)
 
-def toListConst {β : Type} : HList (fun _ => β) ctx → List β
+def toListConst {β : Type u} : HList (fun _ => β) ctx → List β
   | .nil => []
   | .cons x xs => x :: toListConst xs
 
