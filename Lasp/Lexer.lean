@@ -1,4 +1,5 @@
 import Lasp.Regex
+import Lasp.Proofs.Regex
 import Lasp.Action
 import Lasp.Token
 
@@ -76,28 +77,28 @@ namespace Lexer
 /-- Smart-constructor helper lemma: `mkInter r1 r2` is non-nullable if `r1` is non-nullable. -/
 theorem mkInter_nonNull_left (r1 r2 : Regex) (h : r1.nullable = false) :
     (Regex.mkInter r1 r2).nullable = false := by
-  fun_cases Regex.mkInter r1 r2
-  · rfl
-  · rfl
-  · simp [Regex.mkBytes]; split <;> rfl
-  · simp [Regex.nullable] at h
-  · exact h
-  · exact h
-  · simp [Regex.nullable, h]
+  cases hN : (Regex.mkInter r1 r2).nullable with
+  | false => rfl
+  | true =>
+    have hm := (Regex.nullable_iff _).mp hN
+    rw [Regex.matches_mkInter] at hm
+    have ht := (Regex.nullable_iff r1).mpr hm.1
+    rw [h] at ht
+    contradiction
 
 /-- `mkAlt r1 r2` is non-nullable whenever both `r1` and `r2` are non-nullable. -/
 theorem mkAlt_nonNull (r1 r2 : Regex) (h1 : r1.nullable = false) (h2 : r2.nullable = false) :
     (Regex.mkAlt r1 r2).nullable = false := by
-  fun_cases Regex.mkAlt r1 r2
-  · exact h2
-  · exact h1
-  · simp [Regex.mkBytes]; split <;> rfl
-  · simp only [Regex.nullable, Bool.or_eq_false_iff] at h1
-    exact mkAlt_nonNull _ _ h1.1 (mkAlt_nonNull _ _ h1.2 h2)
-  · exact h1
-  · simp [Regex.nullable, h1, h2]
+  cases hN : (Regex.mkAlt r1 r2).nullable with
+  | false => rfl
+  | true =>
+    have hm := (Regex.nullable_iff _).mp hN
+    rw [Regex.matches_mkAlt] at hm
+    rcases hm with hm1 | hm2
+    · have ht := (Regex.nullable_iff r1).mpr hm1; rw [h1] at ht; contradiction
+    · have ht := (Regex.nullable_iff r2).mpr hm2; rw [h2] at ht; contradiction
 
-private def canonLoop
+def canonLoop
     (idx : Nat)
     (seen : Regex)
     (skipAcc : Regex)
