@@ -1,0 +1,7 @@
+.direnv/
+.lake/
+build/
+*.olean
+*.ilean
+*.trace
+result
