@@ -507,7 +507,7 @@ inductive DGNFError where
   | leftoverPlaceholder (ntIndex : Nat)
   deriving BEq, DecidableEq, Repr
 
-private def closeNTs {ntSig loopSig : List Type} :
+def closeNTs {ntSig loopSig : List Type} :
     {sig : List Type} →
     HList (OpenNTDef ntSig loopSig arr Tok Payload) sig →
     Except DGNFError (HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig)
@@ -519,7 +519,7 @@ private def closeNTs {ntSig loopSig : List Type} :
       let rest ← closeNTs ds
       .ok (.cons ⟨d.label, d.terms, d.eps⟩ rest)
 
-private def closeLoops {ntSig loopSig : List Type} :
+def closeLoops {ntSig loopSig : List Type} :
     {sig : List Type} →
     HList (OpenLoopDef ntSig loopSig arr Tok Payload) sig →
     Except DGNFError (HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig)

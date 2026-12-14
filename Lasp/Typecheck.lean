@@ -187,7 +187,7 @@ private def showTokens (ts : TokSet Tok) : List String :=
 def defaultFixFuel : Nat := 256
 
 /-- Terminating Kleene fixed-point driver for `fixRec` (structural recursion on `fuel`). -/
-private def runFixLoop
+def runFixLoop
     {ctx recs : List Type} {α : Type}
     {Γ : CtxTp Tok ctx}
     {binds : RecBinds arr Tok Payload (recs ++ ctx) recs}

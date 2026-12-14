@@ -17,6 +17,8 @@ import Lasp.Proofs.ByteSet
 import Lasp.Proofs.Regex
 import Lasp.Proofs.Lexer
 import Lasp.Proofs.Grammar
+import Lasp.Proofs.Fusion
+import Lasp.Proofs.DGNF
 import Lasp.Proofs.Runtime
 
 def laspVersion : String := "0.1.0"

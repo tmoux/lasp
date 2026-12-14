@@ -140,7 +140,7 @@ where
 -- Lexer–Parser Fusion (`flap` Fig. 6)
 -- ---------------------------------------------------------------------------
 
-private def matchCanonRule [DecidableEq Tok]
+def matchCanonRule [DecidableEq Tok]
     (expectedTok : Tok)
     (tailSeq : NTSeq ntSig loopSig arr (Payload expectedTok) r)
     (cr : CanonRule arr S Tok Payload) :
@@ -173,7 +173,7 @@ private def matchCanonRule [DecidableEq Tok]
       some ⟨cr.regex, cr.hNonNull, Int, .int, seq'⟩
     else none
 
-private def fuseTerms [DecidableEq Tok]
+def fuseTerms [DecidableEq Tok]
     (canonRules : List (CanonRule arr S Tok Payload))
     (terms : List (TermProd ntSig loopSig arr Tok Payload r)) :
     List (FusedProd ntSig loopSig arr S r) × TokSet Tok :=
@@ -182,7 +182,7 @@ private def fuseTerms [DecidableEq Tok]
     canonRules.filterMap (matchCanonRule tp.tok tp.seq)
   (prods, accToks)
 
-private def ruleToken : LexAction arr S Tok Payload → Option Tok
+def ruleToken : LexAction arr S Tok Payload → Option Tok
   | .skip => none
   | .emitUnit t _ => some t
   | .emitConst t _ => some t
@@ -211,7 +211,7 @@ private def expectedItems [TokenName Tok]
     let tokItems := accToks.map (fun t => ErrorItem.token (TokenName.tokenName t))
     if hasEps then tokItems ++ [.eof] else tokItems
 
-private def fuseNTs [DecidableEq Tok] [TokenName Tok]
+def fuseNTs [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
     (nextErrId : Nat) :
     {sig : List Type} →
@@ -232,7 +232,7 @@ private def fuseNTs [DecidableEq Tok] [TokenName Tok]
     let (restF, restErrs, finalId) := fuseNTs lex (nextErrId + 1) ds
     (.cons fnt restF, #[errItems] ++ restErrs, finalId)
 
-private def fuseLoops [DecidableEq Tok] [TokenName Tok]
+def fuseLoops [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
     (nextErrId : Nat) :
     {sig : List Type} →

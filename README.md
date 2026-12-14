@@ -2,7 +2,7 @@
 
 **`lasp`** (*Lean Algebraic Staged Parser*) is a typed algebraic parser combinator library for Lean 4. It targets a restricted class of unambiguous context-free grammars (LL(1)-like deterministic grammars guarded by an algebraic type system) that can be parsed **without backtracking in guaranteed linear time**.
 
-Grammars and lexers are written declaratively using higher-order combinators, statically verified for unambiguity and non-nullability at compile time, normalized into Deterministic Greibach Normal Form (DGNF), fused with the lexer to erase intermediate token streams, and compiled via Lean 4 metaprogramming into specialized native code. Core properties of the library and compiler—including predicate optimization, Brzozowski derivatives, lexer disjointness, algebraic type soundness, and runtime scanner safety—are formally machine-checked in Lean 4 with zero `sorry`s.
+Grammars and lexers are written declaratively using higher-order combinators, statically verified for unambiguity and non-nullability at compile time, normalized into Deterministic Greibach Normal Form (DGNF), fused with the lexer to erase intermediate token streams, and compiled via Lean 4 metaprogramming into specialized native code. Core properties of the library and compiler—including predicate optimization, Brzozowski derivatives, lexer disjointness, algebraic type soundness, end-to-end DGNF normalization and lexer–parser fusion semantic preservation, and runtime scanner safety—are formally machine-checked in Lean 4 with zero `sorry`s.
 
 `lasp` builds on the foundational papers:
 - Neelakantan R. Krishnaswami and Jeremy Yallop, [*A Typed, Algebraic Approach to Parsing*](https://www.cl.cam.ac.uk/~jdy22/papers/a-typed-algebraic-approach-to-parsing.pdf) (PLDI 2019)
@@ -12,7 +12,7 @@ Grammars and lexers are written declaratively using higher-order combinators, st
 
 - **Guaranteed linear-time parsing with zero backtracking**: An algebraic type system rejects ambiguous alternations, left recursion, unguarded fixed points, and nullable lexer rules at compile time.
 - **Declarative combinators, native fused performance**: Write composable lexers and grammars in Lean 4; `compile_parser` fuses lexing and parsing into a single zero-copy pass over `ByteArray` reaching up to **2.7 GB/s**.
-- **Machine-checked formal proofs**: Key algebraic, derivative, lexer, type-soundness, SIMD lookup-table, and runtime-scanner invariants are formally proved in Lean 4 with zero `sorry`s.
+- **Machine-checked formal proofs**: End-to-end semantic preservation from typed source grammars through DGNF normalization and lexer–parser fusion (`normalize_sound`, `fuse_sound`, `compile_pipeline_sound`), alongside derivative, lexer, type-soundness, SIMD lookup-table, and runtime-scanner proofs, are formally verified in Lean 4 with zero `sorry`s.
 - **Zero-cost cold-path diagnostics**: Hot paths run with zero error-state allocation and fall back on failure to structured UTF-8 line/column diagnostics with expected token sets and source snippets.
 
 ## Quick Start
@@ -77,14 +77,16 @@ compile_parser parseArith (arithLexer, arithGrammar)
 
 ## Formal Verification
 
-Five proof modules under `Lasp/Proofs/` verify core compiler and runtime properties with zero `sorry`s:
+Seven proof modules under `Lasp/Proofs/` verify core compiler and runtime properties—including end-to-end semantic preservation of the compilation pipeline—with zero `sorry`s:
 
 | Module | Key Machine-Checked Theorems |
 |---|---|
 | `Lasp.Proofs.ByteSet` | Boolean algebra laws, `synthesizePred_sound` (exactness of predicate synthesis for all 256-bit sets), `buildAsciiNibbleLut_sound` (exactness of 16-byte SIMD nibble LUTs) |
 | `Lasp.Proofs.Regex` | `nullable_iff`, smart-constructor exactness, `deriv_correct` (Brzozowski derivative fundamental theorem), `charClasses_deriv_invariant` (alphabet compression soundness) |
 | `Lasp.Proofs.Lexer` | `canonRule_nonEmpty`, `fusedProd_nonEmpty`, `canonicalize_pairwise_disjoint` (priority-preserving lexer rules are pairwise disjoint) |
-| `Lasp.Proofs.Grammar` | `hasType_sound` (algebraic type soundness over denotational grammar semantics), `hasType_alt_unambiguous` (single-token lookahead unambiguity of alternations) |
+| `Lasp.Proofs.Grammar` | `hasType_sound` (algebraic type soundness over full Kleene least fixed-point `MatchesG` including mutually recursive `fixRec`), `hasType_alt_unambiguous` (single-token lookahead unambiguity of alternations) |
+| `Lasp.Proofs.Fusion` | `fuse_sound` (bidirectional semantic preservation of lexer–parser fusion: `MatchesFusedWithTrail (Fusion.fuse lex g) bs ↔ ∃ ts, LexMatches lex bs ts ∧ MatchesDGNF g ts`) |
+| `Lasp.Proofs.DGNF` | `normalize_sound` (bidirectional semantic preservation of DGNF normalization including `fixRec`, `letIn`, `foldL`/`foldL1`, and placeholder elimination: `MatchesDGNF dgnf w ↔ MatchesG .nil g w`), `compile_pipeline_sound` (end-to-end preservation from typed source grammar through DGNF and fusion to byte-level matching) |
 | `Lasp.Proofs.Runtime` | `scanUntil1_ge`, `scanUntil1_le`, `scanUntil1_stop`, and monotonicity/bounds proofs for bulk byte scanners |
 
 In addition, Lean's dependent types enforce structural compiler invariants directly in the IR: the typechecker returns a kernel-checked `HasType` proof, lexer rules carry `regex.nullable = false` proofs, and DGNF tables use signature-indexed heterogeneous lists with no placeholder states or casts.
