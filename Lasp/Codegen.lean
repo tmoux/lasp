@@ -446,7 +446,8 @@ private def firstBytes (r : Regex) : ByteSet := Id.run do
 -- ---------------------------------------------------------------------------
 
 private structure LutCollector where
-  luts : Array (String × ByteSet) := #[]
+  luts       : Array (String × ByteSet) := #[]
+  nibbleLuts : Array (String × ByteSet) := #[]
 
 private abbrev GenM := StateM LutCollector
 
@@ -456,7 +457,16 @@ private def internLut (s : ByteSet) : GenM String := do
   | some (name, _) => return name
   | none =>
     let name := s!"lut_{st.luts.size}"
-    set ({ luts := st.luts.push (name, s) } : LutCollector)
+    set ({ st with luts := st.luts.push (name, s) } : LutCollector)
+    return name
+
+private def internNibbleLut (s : ByteSet) : GenM String := do
+  let st ← get
+  match st.nibbleLuts.find? (fun p => p.2 == s) with
+  | some (name, _) => return name
+  | none =>
+    let name := s!"nlut_{st.nibbleLuts.size}"
+    set ({ st with nibbleLuts := st.nibbleLuts.push (name, s) } : LutCollector)
     return name
 
 /-- Render a synthesized `ByteSetPred` (proved exact by `synthesizePred_sound`!) on byte var `bVar`. -/
@@ -499,10 +509,14 @@ private def renderSelfLoopAdvance (s : ByteSet) (posVar : String) : GenM String 
     | .orRange mask lo hi =>
       return s!"Lasp.Runtime.scanWhileOrRange bs len hlen {posVar} ({mask.toNat} : UInt8) ({lo.toNat} : UInt8) ({hi.toNat} : UInt8)"
     | .bitmask64 base mask =>
-      return s!"Lasp.Runtime.scanWhileBitmask64 bs len hlen {posVar} ({base.toNat} : UInt8) ({mask} : UInt64)"
+      return s!"Lasp.Runtime.scanWhileBitmask64Fast bs len hlen {posVar} ({base.toNat} : UInt8) ({mask} : UInt64)"
     | .lut sFull =>
-      let lutName ← internLut sFull
-      return s!"Lasp.Runtime.scanWhileLut bs len hlen {posVar} {lutName}"
+      if sFull.isAsciiOnly then
+        let nlutName ← internNibbleLut sFull
+        return s!"Lasp.Runtime.scanWhileAsciiLut bs len hlen {posVar} {nlutName}"
+      else
+        let lutName ← internLut sFull
+        return s!"Lasp.Runtime.scanWhileLut bs len hlen {posVar} {lutName}"
 
 private def renderPayloadExpr (pl : PlanPayload) (uses : Bool) (startVar endVar : String) : String :=
   if !uses then
@@ -781,7 +795,7 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
       let (s0, dst0) := st0.edges.head!
       if dst0 == 1 && st1.selfLoop == some s0 then
         let adv ← renderSelfLoopAdvance s0 "pos"
-        return s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n    {adv}\n"
+        return s!"  @[inline] partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n    {adv}\n"
   -- Fast path 2: `ws+ | commentByte · [^\r\n]*` (3 states: PPM, TOML, Prometheus)
   if dfa.states.size == 3 then
     let st0 := dfa.states[0]!
@@ -802,8 +816,8 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
       let e1 := st0.edges[1]!
       match checkPair e0 e1 |>.orElse (fun _ => checkPair e1 e0) with
       | some (base, mask, cByte) =>
-        return s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
-               s!"    Lasp.Runtime.scanWsAndLineComment bs len hlen pos ({base.toNat} : UInt8) ({mask} : UInt64) ({cByte.toNat} : UInt8)\n"
+        return s!"  @[inline] partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
+               s!"    Lasp.Runtime.scanWsAndLineCommentFast bs len hlen pos ({base.toNat} : UInt8) ({mask} : UInt64) ({cByte.toNat} : UInt8)\n"
       | none => pure ()
   -- General multi-state skip DFA
   let mut out := ""
@@ -1118,11 +1132,13 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       mutualBody := mutualBody ++ loopSrc
     return (mutualBody, totalStates)
   let ((mutualBody, totalStates), lutSt) := genAction.run {}
-  -- Emit static 256-byte LUT tables via `mkLut256` (O(1) kernel check)
+  -- Emit static 256-byte LUT and 16-byte ASCII nibble-LUT tables (O(1) kernel check)
   let lutDefs := Id.run do
     let mut s := ""
     for (name, bset) in lutSt.luts do
       s := s ++ s!"private def {name} : \{ b : ByteArray // b.size = 256 } := Lasp.Runtime.mkLut256 ({bset.w0} : UInt64) ({bset.w1} : UInt64) ({bset.w2} : UInt64) ({bset.w3} : UInt64)\n"
+    for (name, bset) in lutSt.nibbleLuts do
+      s := s ++ s!"private def {name} : \{ b : ByteArray // b.size = 16 } := Lasp.Runtime.mkAsciiNibbleLut ({bset.w0} : UInt64) ({bset.w1} : UInt64)\n"
     return s
   let startUnit := ntTys[plan.startNT]! == .unit
   let runStart :=

@@ -56,11 +56,24 @@ def mkLut256 (w0 w1 w2 w3 : UInt64) : { tbl : ByteArray // tbl.size = 256 } :=
     rw [tbl.property]
     simpa using b.toNat_lt)) != 0
 
+/-- Build a 16-byte ASCII low-nibble bitmask table (`tbl.size = 16`) for SIMD `vpshufb` scanning. -/
+def mkAsciiNibbleLut (w0 w1 : UInt64) : { tbl : ByteArray // tbl.size = 16 } :=
+  let s : Lasp.ByteSet := ⟨w0, w1, 0, 0⟩
+  let arr := Array.ofFn (n := 16) fun (lo : Fin 16) =>
+    let rec go (hi : Nat) (acc : UInt8) : UInt8 :=
+      if hi >= 8 then acc
+      else
+        let b := UInt8.ofNat (hi * 16 + lo.val)
+        let acc' := if s.mem b then acc ||| ((1 : UInt8) <<< UInt8.ofNat hi) else acc
+        go (hi + 1) acc'
+    go 0 0
+  ⟨ByteArray.mk arr, by simp [arr, ByteArray.size]⟩
+
 /-- Slice `bs[start..stop)` as a `ByteArray`. -/
 @[inline] def sliceBytes (bs : ByteArray) (start stop : USize) : ByteArray :=
   bs.extract start.toNat stop.toNat
 
-/-- Unsigned ASCII base-10 integer parser over `[start, stop)` using pure `USize` indexing. -/
+/-- Unsigned ASCII base-10 integer parser over `[start, stop)` (inlined, 1-3 digit unrolled). -/
 @[inline] def parseAsciiIntFast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (start stop : USize) : Int :=
   let s := if stop <= len then stop else len
@@ -88,8 +101,9 @@ where
 -- First-Order Zero-Closure Self-Loop Scanners (compiled to tight C `while` loops)
 -- ---------------------------------------------------------------------------
 
-/-- Scan forward while `pos < len` and byte `!= c0`. -/
-def scanUntil1 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+/-- Scan forward while `pos < len` and byte `!= c0` (AVX2/SSE2 accelerated). -/
+@[extern "lasp_scan_until1"]
+def scanUntil1 (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 : UInt8) : USize :=
   if h : pos < len then
     if getByte bs len hlen pos h == c0 then pos
@@ -101,8 +115,9 @@ decreasing_by
   have h2 := usize_toNat_add_one h
   omega
 
-/-- Scan forward while `pos < len` and byte `∉ {c0, c1}`. -/
-def scanUntil2 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+/-- Scan forward while `pos < len` and byte `∉ {c0, c1}` (AVX2/SSE2 accelerated). -/
+@[extern "lasp_scan_until2"]
+def scanUntil2 (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -115,8 +130,9 @@ decreasing_by
   have h2 := usize_toNat_add_one h
   omega
 
-/-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2}`. -/
-def scanUntil3 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+/-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2}` (AVX2/SSE2 accelerated). -/
+@[extern "lasp_scan_until3"]
+def scanUntil3 (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 c2 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -129,8 +145,9 @@ decreasing_by
   have h2 := usize_toNat_add_one h
   omega
 
-/-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2, c3}`. -/
-def scanUntil4 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+/-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2, c3}` (AVX2/SSE2 accelerated). -/
+@[extern "lasp_scan_until4"]
+def scanUntil4 (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 c2 c3 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -213,8 +230,34 @@ decreasing_by
   have h2 := usize_toNat_add_one h
   omega
 
-/-- Fast single-loop skipper for `ws+ | #[^\r\n]*` (used by PPM, TOML, Prometheus). -/
-def scanWsAndLineComment (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+/-- First-order scan while `b` is in a 16-byte ASCII nibble LUT (AVX2 `vpshufb` accelerated). -/
+@[extern "lasp_scan_while_ascii_lut"]
+def scanWhileAsciiLut (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (lo16 : @& { b : ByteArray // b.size = 16 }) : USize :=
+  if h : pos < len then
+    let b := getByte bs len hlen pos h
+    if b < 128 then
+      let lo : USize := (b % 16).toUSize
+      let entry := lo16.val.uget lo (by
+        rw [lo16.property]
+        have h1 : (b % 16).toNat < 16 := by
+          rw [UInt8.toNat_mod]
+          exact Nat.mod_lt _ (by decide)
+        simpa [lo] using h1)
+      if (entry &&& ((1 : UInt8) <<< (b >>> 4))) != 0 then
+        scanWhileAsciiLut bs len hlen (pos + 1) lo16
+      else pos
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  have h1 := USize.lt_iff_toNat_lt.mp h
+  have h2 := usize_toNat_add_one h
+  omega
+
+/-- Fast single-loop skipper for `ws+ | #[^\r\n]*` (used by PPM, TOML, Prometheus; AVX2 comment skip). -/
+@[extern "lasp_scan_ws_comment"]
+def scanWsAndLineComment (bs : @& ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (wsBase : UInt8) (wsMask : UInt64) (commentByte : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -256,5 +299,28 @@ decreasing_by
     have hAfter := hGe (pos + 1)
     have hAfterNat := USize.le_iff_toNat_le.mp hAfter
     omega
+
+/-- Inline 1-byte fast-path peel for `scanWhileBitmask64` (zero call overhead when 0 whitespace). -/
+@[inline] def scanWhileBitmask64Fast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (base : UInt8) (mask : UInt64) : USize :=
+  if h : pos < len then
+    let d := (getByte bs len hlen pos h).toUInt64 - base.toUInt64
+    if d < 64 && ((mask >>> d) &&& 1) != 0 then
+      scanWhileBitmask64 bs len hlen (pos + 1) base mask
+    else pos
+  else pos
+
+/-- Inline 1-byte fast-path peel for `scanWsAndLineComment` (zero call overhead when 0 whitespace/comment). -/
+@[inline] def scanWsAndLineCommentFast (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (wsBase : UInt8) (wsMask : UInt64) (commentByte : UInt8) : USize :=
+  if h : pos < len then
+    let b := getByte bs len hlen pos h
+    let d := b.toUInt64 - wsBase.toUInt64
+    if d < 64 && ((wsMask >>> d) &&& 1) != 0 then
+      scanWsAndLineComment bs len hlen (pos + 1) wsBase wsMask commentByte
+    else if b == commentByte then
+      scanWsAndLineComment bs len hlen pos wsBase wsMask commentByte
+    else pos
+  else pos
 
 end Lasp.Runtime
