@@ -24,10 +24,12 @@ compile_parser parseMyLang (myLexer, myGrammar)
 ```
 
 At compile time (during Lean command elaboration):
-1. Runs `Lexer.canonicalize`, `Typecheck.typecheck` (producing a verified
-   `HasType` derivation), `DGNFNorm.normalize` (placeholder-free), `DGNF.validate`,
-   and `Fusion.fuse` — failing compilation with a clear Lean error if any static
-   unambiguity, guardedness, or non-nullability invariant is violated.
+1. Runs `Lexer.canonicalize`, `Typecheck.typecheck` (producing an intrinsically
+   verified `AnnChecked` derivation), total `DGNFNorm.normalize` (provably
+   placeholder-free, deterministic, and ε-guarded by `norm_no_leftover_vars`
+   and `normalize_validate_nil`), and `Fusion.fuse` — failing compilation with a
+   clear Lean error if any static unambiguity, guardedness, or non-nullability
+   invariant is violated.
 2. Lowers the `FusedGrammar` into an erased `Type 0` `CompiledPlan`, infers exact
    types for every nonterminal and loop, and builds memoized Brzozowski-derivative
    DFAs using `charClassesMany` and `ByteSet.synthesizePred`.
@@ -140,7 +142,9 @@ private def eraseLoops (idx : Nat) :
 /--
 Full compile-time compilation pipeline (`Type 0` return value):
 `Lexer.canonicalize` → `Typecheck.typecheck` → `DGNFNorm.normalize` →
-`DGNF.validate` → `Fusion.fuse` → `CompiledPlan`.
+`Fusion.fuse` → `CompiledPlan`.
+(Both placeholder elimination and DGNF determinism/ε-guardedness are formally proved
+in `Lasp.Proofs.DGNF`, so no runtime `DGNF.validate` check is required.)
 -/
 def buildPlan {Tok : Type} [DecidableEq Tok] [TokenName Tok]
     {Payload : Tok → Type} {α : Type}
@@ -153,23 +157,17 @@ def buildPlan {Tok : Type} [DecidableEq Tok] [TokenName Tok]
     match Typecheck.typecheck (Hoas.toGrammar g) with
     | .error e => .error s!"Grammar typecheck error: {e}"
     | .ok checked =>
-      match DGNFNorm.normalize checked with
-      | .error e => .error s!"DGNF normalization error: {repr e}"
-      | .ok dgnf =>
-        let violations := DGNF.validate dgnf
-        if !violations.isEmpty then
-          .error s!"DGNF validation failed: {repr violations}"
-        else
-          let fused := Fusion.fuse canonLex dgnf
-          .ok {
-            startNT := fused.start.toNat
-            skipRegex := fused.skipRegex
-            nts := (eraseNTs 0 fused.nts).toArray
-            loops := (eraseLoops 0 fused.loops).toArray
-            errorTable := fused.errorTable
-            dgnfStats := dgnf.stats
-            fusedStats := Fusion.stats fused
-          }
+      let dgnf := DGNFNorm.normalize checked
+      let fused := Fusion.fuse canonLex dgnf
+      .ok {
+        startNT := fused.start.toNat
+        skipRegex := fused.skipRegex
+        nts := (eraseNTs 0 fused.nts).toArray
+        loops := (eraseLoops 0 fused.loops).toArray
+        errorTable := fused.errorTable
+        dgnfStats := dgnf.stats
+        fusedStats := Fusion.stats fused
+      }
 
 -- ---------------------------------------------------------------------------
 -- 3. Type Reconstruction for Emitted Mutual NT / Loop Definitions
@@ -1349,9 +1347,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
     s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
     s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
     s!"    | Except.ok cg =>\n" ++
-    s!"      match Lasp.DGNFNorm.normalize cg with\n" ++
-    s!"      | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
-    s!"      | Except.ok dgnf => Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl dgnf) bs\n\n" ++
+    s!"      Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs\n\n" ++
     s!"end {nsName}\n\n" ++
     s!"def {fnName} (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
     s!"  let len := bs.usize\n" ++

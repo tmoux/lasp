@@ -8,10 +8,10 @@ Comprehensive test suite verifying:
 1. Static rejection of ambiguous, left-recursive, nullable-loop, and non-separable grammars.
 2. Static rejection of empty and nullable lexers.
 3. Exactness & classification of `ByteSet.synthesizePred`.
-4. `DGNF.validate` zero violations across all 10 benchmark grammars.
-5. Cold-path structured `ParseError` diagnostics (line, column, expected items, caret snippet).
-6. Differential agreement across ALL 10 grammars:
+4. Cold-path structured `ParseError` diagnostics (line, column, expected items, caret snippet).
+5. Differential agreement across ALL 10 grammars:
    `lasp-fused` (`compile_parser`) == `lasp-unstaged` (`Fusion.interpFused`) == `Std.Internal.Parsec.ByteArray`!
+   (DGNF determinism and guarded ε-productions are formally proved for all grammars by `normalize_validate_nil`.)
 -/
 
 open Lasp
@@ -163,15 +163,10 @@ private def runUnstaged [DecidableEq Tok] [TokenName Tok]
     match Typecheck.typecheck (Hoas.toGrammar g) with
     | .error e => .error s!"typecheck: {e}"
     | .ok cg =>
-      match DGNFNorm.normalize cg with
-      | .error e => .error s!"dgnf: {repr e}"
-      | .ok dgnf =>
-        let violations := DGNF.validate dgnf
-        if !violations.isEmpty then .error s!"dgnf violations: {repr violations}"
-        else
-          match Fusion.interpFused (Fusion.fuse cl dgnf) bs with
-          | .ok v => .ok v
-          | .error e => .error (e.pretty bs)
+      let dgnf := DGNFNorm.normalize cg
+      match Fusion.interpFused (Fusion.fuse cl dgnf) bs with
+      | .ok v => .ok v
+      | .error e => .error (e.pretty bs)
 
 private def checkTriple [BEq α] [Repr α] [DecidableEq Tok] [TokenName Tok]
     (name : String)

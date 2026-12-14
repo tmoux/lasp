@@ -502,50 +502,32 @@ def normRecBinds [DecidableEq Tok] [Action arr]
     ⟨s2.st, Ren.comp s2.ren s1.ren, .cons id1 s2.val⟩
 end
 
-/-- Errors that could occur if closing an ill-typed open state (unreachable after `typecheck`). -/
-inductive DGNFError where
-  | leftoverPlaceholder (ntIndex : Nat)
-  deriving BEq, DecidableEq, Repr
-
 def closeNTs {ntSig loopSig : List Type} :
     {sig : List Type} →
     HList (OpenNTDef ntSig loopSig arr Tok Payload) sig →
-    Except DGNFError (HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig)
-  | [], .nil => .ok .nil
-  | _ :: _, .cons d ds => do
-    if !d.vars.isEmpty then
-      .error (.leftoverPlaceholder 0)
-    else
-      let rest ← closeNTs ds
-      .ok (.cons ⟨d.label, d.terms, d.eps⟩ rest)
+    HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig
+  | [], .nil => .nil
+  | _ :: _, .cons d ds => .cons ⟨d.label, d.terms, d.eps⟩ (closeNTs ds)
 
 def closeLoops {ntSig loopSig : List Type} :
     {sig : List Type} →
     HList (OpenLoopDef ntSig loopSig arr Tok Payload) sig →
-    Except DGNFError (HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig)
-  | [], .nil => .ok .nil
-  | _ :: _, .cons d ds => do
-    if !d.vars.isEmpty then
-      .error (.leftoverPlaceholder 0)
-    else
-      let rest ← closeLoops ds
-      .ok (.cons ⟨d.label, d.elem, d.step, d.terms⟩ rest)
+    HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig
+  | [], .nil => .nil
+  | _ :: _, .cons d ds => .cons ⟨d.label, d.elem, d.step, d.terms⟩ (closeLoops ds)
 
-/-- Normalize a closed, typechecked grammar into a statically placeholder-free `DGNF`. -/
+/-- Normalize a closed, typechecked grammar into a statically placeholder-free `DGNF`.
+    Total: `norm_no_leftover_vars` proves every `vars` list in `res.st` is empty. -/
 def normalize [DecidableEq Tok] [Action arr]
     (cg : CheckedGrammar arr Tok Payload α) :
-    Except DGNFError (DGNF arr Tok Payload α) := do
+    DGNF arr Tok Payload α :=
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := norm initSt .nil cg.ann
-  let closedNTs ← closeNTs res.st.nts
-  let closedLoops ← closeLoops res.st.loops
-  .ok {
-    ntSig := res.st.ntSig
+  { ntSig := res.st.ntSig
     loopSig := res.st.loopSig
     start := res.val
-    nts := closedNTs
-    loops := closedLoops
-  }
+    nts := closeNTs res.st.nts
+    loops := closeLoops res.st.loops }
 
 end DGNFNorm
 
@@ -560,22 +542,22 @@ inductive DGNFViolation where
 
 namespace DGNF
 
-private def ntFirst [DecidableEq Tok] {ns ls : List Type}
+def ntFirst [DecidableEq Tok] {ns ls : List Type}
     (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (nid : Idx ns r) : TokSet Tok :=
   (HList.lookup nid nts).terms.foldr (fun tp acc => TokSet.insert tp.tok acc) []
 
-private def ntNullable {ns ls : List Type}
+def ntNullable {ns ls : List Type}
     (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (nid : Idx ns r) : Bool :=
   (HList.lookup nid nts).eps.isSome
 
-private def loopFirst [DecidableEq Tok] {ns ls : List Type}
+def loopFirst [DecidableEq Tok] {ns ls : List Type}
     (loops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
     (lid : Idx ls acc) : TokSet Tok :=
   (HList.lookup lid loops).terms.foldr (fun tp acc => TokSet.insert tp.tok acc) []
 
-private def seqFirst [DecidableEq Tok] {ns ls : List Type}
+def seqFirst [DecidableEq Tok] {ns ls : List Type}
     (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (loops : HList (ClosedLoopDef ns ls arr Tok Payload) ls) :
     NTSeq ns ls arr x y → TokSet Tok
@@ -587,7 +569,7 @@ private def seqFirst [DecidableEq Tok] {ns ls : List Type}
   | .loop lid rest =>
     TokSet.union (loopFirst loops lid) (seqFirst nts loops rest)
 
-private def checkSeqGuarded [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
+def checkSeqGuarded [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (loops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
     (owner : Nat) : NTSeq ns ls arr x y → List DGNFViolation
@@ -605,7 +587,7 @@ private def checkSeqGuarded [DecidableEq Tok] [TokenName Tok] {ns ls : List Type
     let here := ov.map (fun t => .unguardedEpsilon owner (TokenName.tokenName t))
     here ++ checkSeqGuarded nts loops owner rest
 
-private def checkDistinct [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
+def checkDistinct [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     (owner : Nat) (seen : TokSet Tok) :
     List (TermProd ns ls arr Tok Payload r) → List DGNFViolation
   | [] => []
@@ -615,7 +597,7 @@ private def checkDistinct [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     else
       checkDistinct owner (tp.tok :: seen) ps
 
-private def validateNTs [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
+def validateNTs [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     (allNTs : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (allLoops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
     (idx : Nat) :
@@ -627,7 +609,7 @@ private def validateNTs [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     (d.terms.flatMap (fun tp => checkSeqGuarded allNTs allLoops idx tp.seq)) ++
     validateNTs allNTs allLoops (idx + 1) ds
 
-private def validateLoops [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
+def validateLoops [DecidableEq Tok] [TokenName Tok] {ns ls : List Type}
     (allNTs : HList (ClosedNTDef ns ls arr Tok Payload) ns)
     (allLoops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
     (idx : Nat) :

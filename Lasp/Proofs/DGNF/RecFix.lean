@@ -191,8 +191,22 @@ theorem allocPlaceholders_stateInv [Action arr]
   | α :: _, .cons tp tps => by
     simp only [DGNFNorm.allocPlaceholders, allocPh, allocNull]
     have hStep := freshNT_stateInv st ph nl hSt (OpenNTDef.empty (r := α)) true tp.nullable
-      (fun _ => rfl) (fun _ => rfl) (fun _ hM => by cases hM)
+      (fun _ => rfl) (fun _ => rfl) (fun _ hM => by cases hM) (fun _ hM => by cases hM)
     exact allocPlaceholders_stateInv hStep tps
+
+theorem allocPlaceholders_ntVarsEmptyPres
+    {st : OpenState arr Tok Payload} :
+    (recs : List Type) →
+    {r : Type} → (nid : Idx st.ntSig r) →
+    (HList.lookup nid st.nts).vars = [] →
+    (HList.lookup ((DGNFNorm.allocPlaceholders st recs).ren nid)
+      (DGNFNorm.allocPlaceholders st recs).st.nts).vars = []
+  | [], _, _, hE => hE
+  | α :: rest, _, nid, hE => by
+    simp only [DGNFNorm.allocPlaceholders, Ren.comp]
+    have h1 := freshNT_ntVarsEmpty_pres st (OpenNTDef.empty (r := α)) nid hE
+    exact allocPlaceholders_ntVarsEmptyPres
+      (st := (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st) rest (.there nid) h1
 
 theorem allocPlaceholders_ntNullPres [Action arr]
     {st : OpenState arr Tok Payload} {nl : NTPred st.ntSig} :

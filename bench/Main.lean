@@ -171,11 +171,9 @@ private def runUnstaged : IO Unit := do
         match Typecheck.typecheck (Hoas.toGrammar g) with
         | .error _ => fun _ => false
         | .ok cg =>
-          match DGNFNorm.normalize cg with
-          | .error _ => fun _ => false
-          | .ok dgnf =>
-            let fg := Fusion.fuse cl dgnf
-            fun bs => (Fusion.interpFused fg bs).isOk
+          let dgnf := DGNFNorm.normalize cg
+          let fg := Fusion.fuse cl dgnf
+          fun bs => (Fusion.interpFused fg bs).isOk
     if !unstaged input then
       throw <| IO.userError s!"{name} unstaged failed!"
     let (fMed, _, fMbps) ← benchFn (fun bs => (fused bs).isOk) input sink 5 11

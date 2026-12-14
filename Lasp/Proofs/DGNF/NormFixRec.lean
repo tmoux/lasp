@@ -131,8 +131,26 @@ theorem norm_fixRec_sound
         copyRecDefs_lookup_alpha sB.st.nts alphas sB.val hDist hDisj i
       rw [hLk] at hM
       exact hB.hSt'.ntPureNull (HList.lookup i sB.val) vp hM hN
+  have hAlphaCopiedVarsEmpty : ∀ {r} (nid : Idx stCopied.ntSig r),
+      alphaIds.contains nid.toNat = true → (HList.lookup nid stCopied.nts).vars = [] := by
+    intro r nid hC
+    rcases (mem_collectIds_iff alphas nid.toNat).mp hC with ⟨β, i, hi⟩
+    rcases idx_toNat_eq (HList.lookup i alphas) nid hi with ⟨hTy, hIdx⟩
+    cases hTy; dsimp only at hIdx; subst hIdx
+    rw [copyRecDefs_lookup_alpha sB.st.nts alphas sB.val hDist hDisj i]
+    exact hB.valGuarded i (allGuarded_lookup hGuard i)
+  have hCopiedVarsArePh : ∀ {r} (nid : Idx stCopied.ntSig r) (vp : VarProd stCopied.ntSig stCopied.loopSig arr r),
+      vp ∈ (HList.lookup nid stCopied.nts).vars → phB.get vp.varId = true := by
+    intro r nid vp hM
+    cases hC : alphaIds.contains nid.toNat with
+    | false =>
+      rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val nid hC] at hM
+      exact hB.hSt'.ntVarsArePh nid vp hM
+    | true =>
+      rw [hAlphaCopiedVarsEmpty nid hC] at hM; cases hM
   have hStElim : StateInv stElim phOut nlOut := by
-    refine { phEmpty := ?_, nullImpliesPh := ?_, ntPureNull := ?_, loopNoNull := ?_ }
+    refine { phEmpty := ?_, nullImpliesPh := ?_, ntPureNull := ?_, loopNoNull := ?_,
+             ntVarsArePh := ?_, loopVarsArePh := ?_ }
     · intro r nid hP
       dsimp only [phOut] at hP
       cases hC : alphaIds.contains nid.toNat with
@@ -173,6 +191,33 @@ theorem norm_fixRec_sound
       split
       · rfl
       · exact hL
+    · intro r nid vp' hM
+      have hLk : HList.lookup nid (elimState stCopied alphaIds).nts =
+          DGNFNorm.substNTDef stCopied.nts alphaIds (HList.lookup nid stCopied.nts) :=
+        lookup_hlist_map _ nid stCopied.nts
+      change vp' ∈ (HList.lookup nid (elimState stCopied alphaIds).nts).vars at hM
+      rw [hLk] at hM
+      dsimp only [DGNFNorm.substNTDef] at hM
+      rcases (expandVars_vars_iff stCopied.nts alphaIds _ vp').mp hM with
+        ⟨hOrig, hNotC⟩ | ⟨vp, _, hC, av, hAv, _⟩
+      · dsimp only [phOut]; rw [hNotC]; exact hCopiedVarsArePh nid vp' hOrig
+      · rw [hAlphaCopiedVarsEmpty vp.varId hC] at hAv; cases hAv
+    · intro acc lid vp' hM
+      have hGo : ∀ (d : OpenLoopDef stCopied.ntSig stCopied.loopSig arr Tok Payload acc)
+          (d0 : OpenLoopDef stCopied.ntSig stCopied.loopSig arr Tok Payload acc),
+          d = DGNFNorm.substLoopDef stCopied.nts alphaIds d0 →
+          (∀ vp0 ∈ d0.vars, phB.get vp0.varId = true) →
+          ∀ vp : VarProd stCopied.ntSig stCopied.loopSig arr d.elem,
+            vp ∈ d.vars → phOut.get vp.varId = true := by
+        intro d d0 hd h0 vp hMem
+        subst hd
+        dsimp only [DGNFNorm.substLoopDef] at hMem
+        rcases (expandVars_vars_iff stCopied.nts alphaIds d0.vars vp).mp hMem with
+          ⟨hOrig, hNotC⟩ | ⟨vp0, _, hC, av, hAv, _⟩
+        · dsimp only [phOut]; rw [hNotC]; exact h0 vp hOrig
+        · rw [hAlphaCopiedVarsEmpty vp0.varId hC] at hAv; cases hAv
+      exact hGo _ (HList.lookup lid stCopied.loops)
+        (lookup_hlist_map _ lid stCopied.loops) (hB.hSt'.loopVarsArePh lid) vp' hM
   -- Assemble `NormPostData`
   refine ⟨recs.length + kB, phOut, nlOut,
     { hShift := shiftRen_comp (allocPlaceholders_shift st recs) hB.hShift
@@ -207,6 +252,16 @@ theorem norm_fixRec_sound
         have hNbC := hCopiedNtNull (sB.ren (sP.ren nid)) b (hOldNotAlpha nid) hNbB
         have hNbE := elimState_ntNullBound_pres (st := stCopied) (nl := nlB) alphaIds hCopiedBound _ b hNbC
         exact ntNullBound_mono_pred (st := elimState stCopied alphaIds) hNlOutImp hNbE
+      ntVarsEmptyPres := fun nid hE => by
+        have hEB := hB.ntVarsEmptyPres (sP.ren nid) (allocPlaceholders_ntVarsEmptyPres recs nid hE)
+        have hEC : (HList.lookup (sB.ren (sP.ren nid)) stCopied.nts).vars = [] := by
+          dsimp only [stCopied, copiedState]
+          rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val _ (hOldNotAlpha nid)]
+          exact hEB
+        change (HList.lookup (sB.ren (sP.ren nid)) (elimState stCopied alphaIds).nts).vars = []
+        dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
+        rw [lookup_hlist_map]
+        simp [DGNFNorm.substNTDef, hEC, DGNFNorm.expandVars]
       valNotPh := by
         dsimp only [phOut]
         have hIn : alphaIds.contains (HList.lookup idx alphas).toNat = true :=
@@ -219,6 +274,14 @@ theorem norm_fixRec_sound
         rw [hAlphaNlB idx] at hC
         have hE := elimState_ntNullBound_pres (st := stCopied) (nl := nlB) alphaIds hCopiedBound _ _ hC
         exact ntNullBound_mono_pred (st := elimState stCopied alphaIds) hNlOutImp hE
+      valGuarded := fun _ => by
+        have hIn : alphaIds.contains (HList.lookup idx alphas).toNat = true :=
+          (mem_collectIds_iff alphas _).mpr ⟨α, idx, rfl⟩
+        have hEC := hAlphaCopiedVarsEmpty (HList.lookup idx alphas) hIn
+        change (HList.lookup (HList.lookup idx alphas) (elimState stCopied alphaIds).nts).vars = []
+        dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
+        rw [lookup_hlist_map]
+        simp [DGNFNorm.substNTDef, hEC, DGNFNorm.expandVars]
       sem := fun Φ' hV' => by
         -- Step 0: `Φ'` is `none` on all `alphas`, and `stElim` ≡ `stCopied`
         have hPhiNoneAlpha : ∀ {r} (i : Idx sB.st.ntSig r), alphaIds.contains i.toNat = true → Φ'.get i = none :=

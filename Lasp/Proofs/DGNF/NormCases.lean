@@ -29,13 +29,15 @@ theorem norm_eps_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defE false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defE false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defE nid hE
       valNotPh := rfl
       valNullBound := ⟨fun _ => rfl, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defE Φ' nid w,
          fun ρ _ _ w => (freshNT_here_iff st defE Φ' (hV' .here rfl) w).trans (by
@@ -52,13 +54,15 @@ theorem norm_tok_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defT false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defT false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defT nid hE
       valNotPh := rfl
       valNullBound := ⟨fun h => by simp [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defT Φ' nid w,
          fun ρ _ _ w => (freshNT_here_iff st defT Φ' (hV' .here rfl) w).trans (by
@@ -75,13 +79,15 @@ theorem norm_bot_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defB false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defB false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defB nid hE
       valNotPh := rfl
       valNullBound := ⟨fun h => by simp [OpenNTDef.empty, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defB Φ' nid w,
          fun ρ _ _ w => (freshNT_here_iff st defB Φ' (hV' .here rfl) w).trans (by
@@ -111,6 +117,9 @@ theorem norm_map_sound
     { hShift := shiftRen_comp h1.hShift shiftRen_weaken
       hSt' := freshNT_stateInv s1.st ph1 nl1 h1.hSt' def2 false false
         (fun h => by cases h) (fun h => by cases h) hDefPure
+        (fun vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact h1.hSt'.ntVarsArePh s1.val vp0 hM0)
       phPres := fun nid => h1.phPres nid
       nullPres := fun nid => h1.nullPres nid
       phFresh := fun nid hP => by
@@ -121,6 +130,8 @@ theorem norm_map_sound
           exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB =>
         freshNT_ntNullBound_pres s1.st nl1 def2 false (s1.ren nid) b (h1.ntNullPres nid b hB)
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres s1.st def2 (s1.ren nid) (h1.ntVarsEmptyPres nid hE)
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun hE => ?_, fun vp hM hN => ?_⟩
@@ -131,6 +142,8 @@ theorem norm_map_sound
           rcases List.mem_map.mp hM1 with ⟨vp0, hM0, rfl⟩
           have hB0 := h1.valNullBound.2 vp0 hM0 hN
           exact ⟨hB0.1, (extractPureMap_rename Ren.weaken Ren.id _).trans (extractPureMap_append_map vp0.seq f hB0.2)⟩
+      valGuarded := fun hG => by
+        simp [s2, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, mappedVars, d1, h1.valGuarded hG]
       sem := fun Φ' hV' => by
         let Φ1 : Oracle Tok s1.st.ntSig := Φ'.pullback Ren.weaken
         have hV1 : OracleValid ph1 Φ1 := fun nid hF => hV' (.there nid) hF
@@ -179,13 +192,15 @@ theorem norm_seq_empty_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defB false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defB false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defB nid hE
       valNotPh := rfl
       valNullBound := ⟨fun h => by simp [OpenNTDef.empty, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defB Φ' nid w,
          fun ρ hSat _ w => (freshNT_here_iff st defB Φ' (hV' .here rfl) w).trans (by
@@ -234,6 +249,9 @@ theorem norm_seq_nonempty_sound
     { hShift := shiftRen_comp (shiftRen_comp h1.hShift h2.hShift) shiftRen_weaken
       hSt' := freshNT_stateInv s2.st ph2 nl2 h2.hSt' def3 false false
         (fun h => by cases h) (fun h => by cases h) hDefPure
+        (fun vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact h2.hSt'.ntVarsArePh n1 vp0 hM0)
       phPres := fun nid => (h2.phPres (s1.ren nid)).trans (h1.phPres nid)
       nullPres := fun nid => (h2.nullPres (s1.ren nid)).trans (h1.nullPres nid)
       phFresh := fun nid hP => by
@@ -247,6 +265,9 @@ theorem norm_seq_nonempty_sound
       ntNullPres := fun nid b hB =>
         freshNT_ntNullBound_pres s2.st nl2 def3 false (s2.ren (s1.ren nid)) b
           (h2.ntNullPres (s1.ren nid) b (h1.ntNullPres nid b hB))
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres s2.st def3 (s2.ren (s1.ren nid))
+          (h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE))
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun hE => by simp [s3, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at hE,
@@ -256,6 +277,10 @@ theorem norm_seq_nonempty_sound
         rcases List.mem_map.mp hM1 with ⟨vp0, hM0, rfl⟩
         have hF := (hN1Bound.2 vp0 hM0 hN).1
         cases hF
+      valGuarded := fun hG => by
+        have hG1 : tp1.guarded = true := by unfold Tp.tConcat at hG; split at hG <;> exact hG
+        have hD1 : d1.vars = [] := h2.ntVarsEmptyPres s1.val (h1.valGuarded hG1)
+        simp [s3, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, seqVars, hD1]
       sem := fun Φ' hV' => by
         let Φ2 : Oracle Tok s2.st.ntSig := Φ'.pullback Ren.weaken
         have hV2 : OracleValid ph2 Φ2 := fun nid hF => hV' (.there nid) hF
@@ -344,6 +369,10 @@ theorem norm_alt_sound
     { hShift := shiftRen_comp (shiftRen_comp h1.hShift h2.hShift) shiftRen_weaken
       hSt' := freshNT_stateInv s2.st ph2 nl2 h2.hSt' def3 false false
         (fun h => by cases h) (fun h => by cases h) hDefPure
+        (fun vp hM => by
+          rcases List.mem_append.mp hM with hM1 | hM2
+          · exact h2.hSt'.ntVarsArePh n1 vp hM1
+          · exact h2.hSt'.ntVarsArePh n2 vp hM2)
       phPres := fun nid => (h2.phPres (s1.ren nid)).trans (h1.phPres nid)
       nullPres := fun nid => (h2.nullPres (s1.ren nid)).trans (h1.nullPres nid)
       phFresh := fun nid hP => by
@@ -357,6 +386,9 @@ theorem norm_alt_sound
       ntNullPres := fun nid b hB =>
         freshNT_ntNullBound_pres s2.st nl2 def3 false (s2.ren (s1.ren nid)) b
           (h2.ntNullPres (s1.ren nid) b (h1.ntNullPres nid b hB))
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres s2.st def3 (s2.ren (s1.ren nid))
+          (h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE))
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun hE => ?_, fun vp hM hN => ?_⟩
@@ -371,6 +403,11 @@ theorem norm_alt_sound
             exact ⟨by simp [Tp.tDisj, hB.1], (extractPureMap_rename Ren.weaken Ren.id _).trans hB.2⟩
           · have hB := h2.valNullBound.2 vp0 hM2 hN
             exact ⟨by simp [Tp.tDisj, hB.1], (extractPureMap_rename Ren.weaken Ren.id _).trans hB.2⟩
+      valGuarded := fun hG => by
+        simp only [Tp.tDisj, Bool.and_eq_true] at hG
+        have hD1 : d1.vars = [] := h2.ntVarsEmptyPres s1.val (h1.valGuarded hG.1)
+        have hD2 : d2.vars = [] := h2.valGuarded hG.2
+        simp [s3, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, hD1, hD2]
       sem := fun Φ' hV' => by
         let Φ2 : Oracle Tok s2.st.ntSig := Φ'.pullback Ren.weaken
         have hV2 : OracleValid ph2 Φ2 := fun nid hF => hV' (.there nid) hF
@@ -435,8 +472,10 @@ theorem norm_var_sound
         nullPres := fun _ => rfl
         phFresh := fun nid _ => ⟨nid, rfl⟩
         ntNullPres := fun _ _ hB => hB
+        ntVarsEmptyPres := fun _ hE => hE
         valNotPh := hSyn.1
-        valNullBound := hSyn.2
+        valNullBound := hSyn.2.1
+        valGuarded := hSyn.2.2
         sem := fun Φ _ =>
           ⟨fun _ _ => Iff.rfl,
            fun ρ _ hEnvSem w => by
@@ -453,10 +492,13 @@ theorem norm_var_sound
           (fun h => by cases h) (fun h => by cases h)
           (fun vp hM _ => by
             simp only [defV, List.mem_singleton] at hM; subst hM; rfl)
+          (fun vp hM => by
+            simp only [defV, List.mem_singleton] at hM; subst hM; exact hSyn.1)
         phPres := fun _ => rfl
         nullPres := fun _ => rfl
         phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
         ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defV false nid b hB
+        ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defV nid hE
         valNotPh := rfl
         valNullBound := by
           refine ⟨fun h => by simp [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h, fun vp hM hN => ?_⟩
@@ -464,7 +506,8 @@ theorem norm_var_sound
           rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
           simp only [List.mem_singleton] at hM0
           subst hM0
-          exact ⟨hSyn.2.symm.trans hN, rfl⟩
+          exact ⟨hSyn.2.1.symm.trans hN, rfl⟩
+        valGuarded := fun hG => by rw [hSyn.2.2] at hG; cases hG
         sem := fun Φ' hV' => by
           let Φ : Oracle Tok st.ntSig := Φ'.pullback Ren.weaken
           refine ⟨fun nid w => freshNT_NT_iff_any st defV Φ' nid w,
@@ -509,8 +552,10 @@ theorem norm_letIn_sound
         rcases h1.phFresh old1 hP1 with ⟨old0, rfl⟩
         exact ⟨old0, rfl⟩
       ntNullPres := fun nid b hB => h2.ntNullPres (s1.ren nid) b (h1.ntNullPres nid b hB)
+      ntVarsEmptyPres := fun nid hE => h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE)
       valNotPh := h2.valNotPh
       valNullBound := h2.valNullBound
+      valGuarded := h2.valGuarded
       sem := fun Φ2 hV2 => by
         have hSem2 := h2.sem Φ2 hV2
         let Φ1 : Oracle Tok s1.st.ntSig := Φ2.pullback s2.ren
@@ -548,6 +593,7 @@ theorem norm_label_sound
     { hShift := shiftRen_comp h1.hShift shiftRen_weaken
       hSt' := freshNT_stateInv s1.st ph1 nl1 h1.hSt' def2 false false
         (fun h => by cases h) (fun h => by cases h) (fun vp hM hN => h1.hSt'.ntPureNull s1.val vp hM hN)
+        (fun vp hM => h1.hSt'.ntVarsArePh s1.val vp hM)
       phPres := fun nid => h1.phPres nid
       nullPres := fun nid => h1.nullPres nid
       phFresh := fun nid hP => by
@@ -558,6 +604,8 @@ theorem norm_label_sound
           exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB =>
         freshNT_ntNullBound_pres s1.st nl1 def2 false (s1.ren nid) b (h1.ntNullPres nid b hB)
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres s1.st def2 (s1.ren nid) (h1.ntVarsEmptyPres nid hE)
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun hE => h1.valNullBound.1 hE, fun vp hM hN => ?_⟩
@@ -565,6 +613,8 @@ theorem norm_label_sound
         rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
         have hB := h1.valNullBound.2 vp0 hM0 hN
         exact ⟨hB.1, (extractPureMap_rename Ren.weaken Ren.id _).trans hB.2⟩
+      valGuarded := fun hG => by
+        simp [s2, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, d1, h1.valGuarded hG]
       sem := fun Φ' hV' => by
         let Φ1 : Oracle Tok s1.st.ntSig := Φ'.pullback Ren.weaken
         have hV1 : OracleValid ph1 Φ1 := fun nid hF => hV' (.there nid) hF
@@ -592,13 +642,15 @@ theorem norm_foldL_empty_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defE false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defE false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defE nid hE
       valNotPh := rfl
       valNullBound := ⟨fun _ => rfl, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defE Φ' nid w,
          fun ρ hSat _ w => (freshNT_here_iff st defE Φ' (hV' .here rfl) w).trans (by
@@ -648,6 +700,7 @@ theorem norm_foldL_nonempty_sound
     | true => exact False.elim (by have hF := (hBdBound.2 vp hM hN).1; cases hF)
   have hStL : StateInv stL ph1 nl1 :=
     freshLoop_stateInv s1.st ph1 nl1 h1.hSt' defLoop hDefLoopNoNull
+      (fun vp hM => h1.hSt'.ntVarsArePh s1.val vp hM)
   have hBd'Bound : NTNullBound stL nl1 s1.val false :=
     freshLoop_ntNullBound_pres s1.st nl1 defLoop s1.val false hBdBound
   let def2 : OpenNTDef stL.ntSig stL.loopSig arr Tok Payload acc :=
@@ -660,6 +713,9 @@ theorem norm_foldL_nonempty_sound
     { hShift := shiftRen_comp h1.hShift shiftRen_weaken
       hSt' := freshNT_stateInv stL ph1 nl1 hStL def2 false false
         (fun h => by cases h) (fun h => by cases h) hDef2Pure
+        (fun vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact hStL.ntVarsArePh s1.val vp0 hM0)
       phPres := fun nid => h1.phPres nid
       nullPres := fun nid => h1.nullPres nid
       phFresh := fun nid hP => by
@@ -671,6 +727,9 @@ theorem norm_foldL_nonempty_sound
       ntNullPres := fun nid b hB =>
         freshNT_ntNullBound_pres stL nl1 def2 false (s1.ren nid) b
           (freshLoop_ntNullBound_pres s1.st nl1 defLoop (s1.ren nid) b (h1.ntNullPres nid b hB))
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres stL def2 (s1.ren nid)
+          (freshLoop_ntVarsEmpty_pres s1.st defLoop (s1.ren nid) (h1.ntVarsEmptyPres nid hE))
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun _ => rfl, fun vp hM hN => ?_⟩
@@ -678,6 +737,9 @@ theorem norm_foldL_nonempty_sound
         rcases List.mem_map.mp hM with ⟨vp1, hM1, rfl⟩
         rcases List.mem_map.mp hM1 with ⟨vp0, hM0, rfl⟩
         have hF := (hBd'Bound.2 vp0 hM0 hN).1; cases hF
+      valGuarded := fun hG => by
+        have hBd' : bd'.vars = [] := freshLoop_ntVarsEmpty_pres s1.st defLoop s1.val (h1.valGuarded hG)
+        simp [s2, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, wrapV, hBd']
       sem := fun Φ' hV' => by
         let Φ1 : Oracle Tok s1.st.ntSig := Φ'.pullback Ren.weaken
         have hV1 : OracleValid ph1 Φ1 := fun nid hF => hV' (.there nid) hF
@@ -754,13 +816,15 @@ theorem norm_foldL1_emptySeed_sound
   refine ⟨1, ph.weaken false, nl.weaken false,
     { hShift := shiftRen_weaken
       hSt' := freshNT_stateInv st ph nl hSt defB false false
-        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h)
+        (fun h => by cases h) (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
       phPres := fun _ => rfl
       nullPres := fun _ => rfl
       phFresh := fun nid hP => by cases nid with | here => cases hP | there old => exact ⟨old, rfl⟩
       ntNullPres := fun nid b hB => freshNT_ntNullBound_pres st nl defB false nid b hB
+      ntVarsEmptyPres := fun nid hE => freshNT_ntVarsEmpty_pres st defB nid hE
       valNotPh := rfl
       valNullBound := ⟨fun h => by simp [OpenNTDef.empty, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h, fun _ h => by cases h⟩
+      valGuarded := fun _ => rfl
       sem := fun Φ' hV' =>
         ⟨fun nid w => freshNT_NT_iff_any st defB Φ' nid w,
          fun ρ hSat _ w => (freshNT_here_iff st defB Φ' (hV' .here rfl) w).trans (by
@@ -789,8 +853,12 @@ theorem norm_foldL1_emptyBody_sound
       nullPres := h1.nullPres
       phFresh := h1.phFresh
       ntNullPres := h1.ntNullPres
+      ntVarsEmptyPres := h1.ntVarsEmptyPres
       valNotPh := h1.valNotPh
       valNullBound := ntNullBound_mono_bool (fun h => by simp [Tp.tConcat, Tp.tStar, Tp.isEmptyType, h]) h1.valNullBound
+      valGuarded := fun hG => by
+        have hGS : tpS.guarded = true := by unfold Tp.tConcat at hG; split at hG <;> exact hG
+        exact h1.valGuarded hGS
       sem := fun Φ' hV' => by
         have hSem1 := h1.sem Φ' hV'
         refine ⟨hSem1.1, fun ρ hSat hEnvSem w => ?_⟩
@@ -845,6 +913,7 @@ theorem norm_foldL1_nonempty_sound
     | true => exact False.elim (by have hF := (hBdBound.2 vp hM hN).1; cases hF)
   have hStL : StateInv stL ph2 nl2 :=
     freshLoop_stateInv s2.st ph2 nl2 h2.hSt' defLoop hDefLoopNoNull
+      (fun vp hM => h2.hSt'.ntVarsArePh bodyId vp hM)
   have hSd'Bound : NTNullBound stL nl2 seedId false :=
     freshLoop_ntNullBound_pres s2.st nl2 defLoop seedId false hSdBound
   let def3 : OpenNTDef stL.ntSig stL.loopSig arr Tok Payload acc :=
@@ -857,6 +926,9 @@ theorem norm_foldL1_nonempty_sound
     { hShift := shiftRen_comp (shiftRen_comp h1.hShift h2.hShift) shiftRen_weaken
       hSt' := freshNT_stateInv stL ph2 nl2 hStL def3 false false
         (fun h => by cases h) (fun h => by cases h) hDef3Pure
+        (fun vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact hStL.ntVarsArePh seedId vp0 hM0)
       phPres := fun nid => (h2.phPres (s1.ren nid)).trans (h1.phPres nid)
       nullPres := fun nid => (h2.nullPres (s1.ren nid)).trans (h1.nullPres nid)
       phFresh := fun nid hP => by
@@ -871,6 +943,10 @@ theorem norm_foldL1_nonempty_sound
         freshNT_ntNullBound_pres stL nl2 def3 false (s2.ren (s1.ren nid)) b
           (freshLoop_ntNullBound_pres s2.st nl2 defLoop (s2.ren (s1.ren nid)) b
             (h2.ntNullPres (s1.ren nid) b (h1.ntNullPres nid b hB)))
+      ntVarsEmptyPres := fun nid hE =>
+        freshNT_ntVarsEmpty_pres stL def3 (s2.ren (s1.ren nid))
+          (freshLoop_ntVarsEmpty_pres s2.st defLoop (s2.ren (s1.ren nid))
+            (h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE)))
       valNotPh := rfl
       valNullBound := by
         refine ⟨fun h => by simp [s3, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at h,
@@ -879,6 +955,11 @@ theorem norm_foldL1_nonempty_sound
         rcases List.mem_map.mp hM with ⟨vp1, hM1, rfl⟩
         rcases List.mem_map.mp hM1 with ⟨vp0, hM0, rfl⟩
         have hF := (hSd'Bound.2 vp0 hM0 hN).1; cases hF
+      valGuarded := fun hG => by
+        have hGS : tpS.guarded = true := by unfold Tp.tConcat at hG; split at hG <;> exact hG
+        have hSd' : sd'.vars = [] :=
+          freshLoop_ntVarsEmpty_pres s2.st defLoop seedId (h2.ntVarsEmptyPres s1.val (h1.valGuarded hGS))
+        simp [s3, DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, wrapV, hSd']
       sem := fun Φ' hV' => by
         let Φ2 : Oracle Tok s2.st.ntSig := Φ'.pullback Ren.weaken
         have hV2 : OracleValid ph2 Φ2 := fun nid hF => hV' (.there nid) hF

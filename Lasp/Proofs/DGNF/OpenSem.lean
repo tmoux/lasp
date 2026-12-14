@@ -1016,6 +1016,11 @@ structure StateInv [Action arr] (st : OpenState arr Tok Payload)
   loopNoNull : ∀ {acc} (lid : Idx st.loopSig acc)
     (vp : VarProd st.ntSig st.loopSig arr (HList.lookup lid st.loops).elem),
     vp ∈ (HList.lookup lid st.loops).vars → isNull.get vp.varId = false
+  ntVarsArePh : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
+    vp ∈ (HList.lookup nid st.nts).vars → activePh.get vp.varId = true
+  loopVarsArePh : ∀ {acc} (lid : Idx st.loopSig acc)
+    (vp : VarProd st.ntSig st.loopSig arr (HList.lookup lid st.loops).elem),
+    vp ∈ (HList.lookup lid st.loops).vars → activePh.get vp.varId = true
 
 /-- An oracle is valid w.r.t. `activePh` if it only assigns languages to active placeholders. -/
 def OracleValid {ntSig : List Type} (activePh : NTPred ntSig) (Φ : Oracle Tok ntSig) : Prop :=
@@ -1026,8 +1031,14 @@ def EnvSynInv [Action arr] (st : OpenState arr Tok Payload) (activePh isNull : N
     {ctx : List Type} (Γ : CtxTp Tok ctx) (env : NormEnv st.ntSig ctx) : Prop :=
   ∀ {α : Type} (i : Idx ctx α),
     match HList.lookup i env with
-    | .envFix alpha => activePh.get alpha = true ∧ isNull.get alpha = (CtxTp.lookup i Γ).nullable
-    | .envLet nid => activePh.get nid = false ∧ NTNullBound st isNull nid (CtxTp.lookup i Γ).nullable
+    | .envFix alpha =>
+        activePh.get alpha = true ∧
+        isNull.get alpha = (CtxTp.lookup i Γ).nullable ∧
+        (CtxTp.lookup i Γ).guarded = false
+    | .envLet nid =>
+        activePh.get nid = false ∧
+        NTNullBound st isNull nid (CtxTp.lookup i Γ).nullable ∧
+        ((CtxTp.lookup i Γ).guarded = true → (HList.lookup nid st.nts).vars = [])
 
 /-- Semantic invariant linking `ρ : LangEnv` to `env : NormEnv` under oracle `Φ`. -/
 def EnvSemInv (st : OpenState arr Tok Payload) (Φ : Oracle Tok st.ntSig)
@@ -1049,6 +1060,14 @@ theorem freshNT_ntNullBound_pres [Action arr]
   simp only [VarProd.rename, extractPureMap_rename]
   exact hB.2 vp0 hM0 hN
 
+theorem freshNT_ntVarsEmpty_pres
+    (st : OpenState arr Tok Payload)
+    {α : Type} (defNT : OpenNTDef st.ntSig st.loopSig arr Tok Payload α)
+    {r : Type} (nid : Idx st.ntSig r)
+    (hE : (HList.lookup nid st.nts).vars = []) :
+    (HList.lookup (.there nid) (DGNFNorm.freshNT st defNT).st.nts).vars = [] := by
+  simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename, hE, List.map_nil]
+
 theorem freshNT_stateInv [Action arr]
     (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
     (hSt : StateInv st ph nl)
@@ -1056,10 +1075,12 @@ theorem freshNT_stateInv [Action arr]
     (vPh vNl : Bool)
     (hHereEmpty : vPh = true → defNT = OpenNTDef.empty)
     (hHereNullImp : vNl = true → vPh = true)
-    (hHerePure : ∀ vp ∈ defNT.vars, nl.get vp.varId = true → vp.seq.extractPureMap.isSome = true) :
+    (hHerePure : ∀ vp ∈ defNT.vars, nl.get vp.varId = true → vp.seq.extractPureMap.isSome = true)
+    (hHereVarsPh : ∀ vp ∈ defNT.vars, ph.get vp.varId = true) :
     StateInv (DGNFNorm.freshNT st defNT).st (ph.weaken vPh) (nl.weaken vNl) := by
   simp only [DGNFNorm.freshNT]
-  refine { phEmpty := ?_, nullImpliesPh := ?_, ntPureNull := ?_, loopNoNull := ?_ }
+  refine { phEmpty := ?_, nullImpliesPh := ?_, ntPureNull := ?_, loopNoNull := ?_,
+           ntVarsArePh := ?_, loopVarsArePh := ?_ }
   · intro r nid hP
     cases nid with
     | here =>
@@ -1095,6 +1116,36 @@ theorem freshNT_stateInv [Action arr]
       rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
       exact h0 vp0 hM0
     exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopNoNull lid) vp hM
+  · intro r nid vp hM
+    cases nid with
+    | here =>
+      simp only [lookup_here, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hHereVarsPh vp0 hM0
+    | there nid' =>
+      simp only [lookup_there, lookup_hlist_map, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hSt.ntVarsArePh nid' vp0 hM0
+  · intro acc lid vp hM
+    have hGo : ∀ (d : OpenLoopDef (α :: st.ntSig) st.loopSig arr Tok Payload acc)
+        (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc),
+        d = d0.rename Ren.weaken Ren.id →
+        (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+        ∀ vp' : VarProd (α :: st.ntSig) st.loopSig arr d.elem,
+          vp' ∈ d.vars → (ph.weaken vPh).get vp'.varId = true := by
+      intro d d0 hd h0 vp' hM'
+      subst hd
+      rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
+      exact h0 vp0 hM0
+    exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopVarsArePh lid) vp hM
+
+theorem freshLoop_ntVarsEmpty_pres
+    (st : OpenState arr Tok Payload)
+    {acc : Type} (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc)
+    {r : Type} (nid : Idx st.ntSig r)
+    (hE : (HList.lookup nid st.nts).vars = []) :
+    (HList.lookup nid (freshLoopState st defLoop).nts).vars = [] := by
+  simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename, hE, List.map_nil]
 
 theorem freshLoop_ntNullBound_pres [Action arr]
     (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig)
@@ -1112,9 +1163,11 @@ theorem freshLoop_stateInv [Action arr]
     (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
     (hSt : StateInv st ph nl)
     {acc : Type} (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc)
-    (hDefLoopNoNull : ∀ vp ∈ defLoop.vars, nl.get vp.varId = false) :
+    (hDefLoopNoNull : ∀ vp ∈ defLoop.vars, nl.get vp.varId = false)
+    (hDefLoopVarsPh : ∀ vp ∈ defLoop.vars, ph.get vp.varId = true) :
     StateInv (freshLoopState st defLoop) ph nl := by
-  refine { phEmpty := ?_, nullImpliesPh := hSt.nullImpliesPh, ntPureNull := ?_, loopNoNull := ?_ }
+  refine { phEmpty := ?_, nullImpliesPh := hSt.nullImpliesPh, ntPureNull := ?_, loopNoNull := ?_,
+           ntVarsArePh := ?_, loopVarsArePh := ?_ }
   · intro r nid hP
     simp only [freshLoopState, lookup_hlist_map, hSt.phEmpty nid hP]; rfl
   · intro r nid vp hM hN
@@ -1139,6 +1192,27 @@ theorem freshLoop_stateInv [Action arr]
         rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
         exact h0 vp0 hM0
       exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopNoNull lid') vp hM
+  · intro r nid vp hM
+    simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename] at hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    exact hSt.ntVarsArePh nid vp0 hM0
+  · intro acc' lid vp hM
+    cases lid with
+    | here =>
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hDefLoopVarsPh vp0 hM0
+    | there lid' =>
+      have hGo : ∀ (d : OpenLoopDef st.ntSig (acc :: st.loopSig) arr Tok Payload acc')
+          (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc'),
+          d = d0.rename Ren.id Ren.weaken →
+          (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+          ∀ vp' : VarProd st.ntSig (acc :: st.loopSig) arr d.elem,
+            vp' ∈ d.vars → ph.get vp'.varId = true := by
+        intro d d0 hd h0 vp' hM'
+        subst hd
+        rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
+        exact h0 vp0 hM0
+      exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopVarsArePh lid') vp hM
 
 end OpenSemantics
 end Lasp

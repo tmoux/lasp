@@ -1,18 +1,21 @@
 import Lasp.Proofs.Fusion
-import Lasp.Proofs.DGNF.AnnChecked
 import Lasp.Proofs.DGNF.OpenSem
 import Lasp.Proofs.DGNF.Elim
 import Lasp.Proofs.DGNF.RecFix
 import Lasp.Proofs.DGNF.NormPost
 import Lasp.Proofs.DGNF.NormCases
 import Lasp.Proofs.DGNF.NormFixRec
+import Lasp.Proofs.DGNF.Validate
 
 /-!
 # Lasp.Proofs.DGNF
 
-End-to-end machine-checked semantic preservation for DGNF normalization
-(`normalize_sound`) and the full compilation pipeline (`compile_pipeline_sound`),
-assembled from the parallel proof submodules under `Lasp/Proofs/DGNF/`.
+End-to-end machine-checked formal verification for DGNF normalization and compilation:
+- `norm_no_leftover_vars`: no placeholder variables survive normalization (`flap` Lemma 3.4 / Theorem 3.3);
+- `normalize_dgnf_nodup`, `normalize_dgnf_guarded_eps`, `normalize_validate_nil`:
+  syntactic DGNF determinism & guarded ε-productions (`flap` Theorem 3.7);
+- `normalize_sound`: exact token-language preservation (`flap` Theorem 3.8);
+- `compile_pipeline_sound`: end-to-end byte-level lexer–parser fusion soundness.
 -/
 
 namespace Lasp
@@ -75,7 +78,7 @@ theorem norm_sound :
     have hEnvSyn1 : EnvSynInv s1.st ph1 nl1 (.cons ag.tp Γ) env1 := by
       intro β idx
       cases idx with
-      | here => exact ⟨hp1.valNotPh, hp1.valNullBound⟩
+      | here => exact ⟨hp1.valNotPh, hp1.valNullBound, hp1.valGuarded⟩
       | there idx' => exact envSynInv_lift hEnvSyn hp1 idx'
     rcases norm_sound hB s1.st ph1 nl1 env1 hp1.hSt' hEnvSyn1 with ⟨_, _, _, hp2⟩
     exact norm_letIn_sound st ph nl Γ env (annChecked_hasType hG) s1 hp1 (DGNFNorm.norm s1.st env1 ab) hp2
@@ -126,11 +129,14 @@ theorem norm_sound :
       cases hSp : idxSplit x with
       | inl i =>
         rw [lookup_append_inl x hSp (DGNFNorm.toFixEnv sP.val) _, lookup_toFixEnv]
-        refine ⟨allocPh_val st ph recs i, ?_⟩
-        change (allocNull st nl tps').get (HList.lookup i sP.val) =
-          (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable
-        rw [lookup_append_inl x hSp (unmarkGuarded tps) Γ, allocNull_val st nl tps' i]
-        exact (ctxTpEq_lookup_null hEq i).symm
+        refine ⟨allocPh_val st ph recs i, ?_, ?_⟩
+        · change (allocNull st nl tps').get (HList.lookup i sP.val) =
+            (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable
+          rw [lookup_append_inl x hSp (unmarkGuarded tps) Γ, allocNull_val st nl tps' i]
+          exact (ctxTpEq_lookup_null hEq i).symm
+        · change (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).guarded = false
+          rw [lookup_append_inl x hSp (unmarkGuarded tps) Γ]
+          exact unmarkGuarded_lookup_guarded tps i
       | inr j =>
         rw [lookup_append_inr x hSp (DGNFNorm.toFixEnv sP.val) _, lookup_hlist_map]
         have hJ := hEnvSyn j
@@ -138,15 +144,22 @@ theorem norm_sound :
         | envFix alpha =>
           rw [hLk] at hJ
           change phP.get (sP.ren alpha) = true ∧
-            nlP.get (sP.ren alpha) = (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable
+            nlP.get (sP.ren alpha) = (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable ∧
+            (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).guarded = false
           rw [lookup_append_inr x hSp (unmarkGuarded tps) Γ]
-          exact ⟨(allocPh_ren st ph recs alpha).trans hJ.1, (allocNull_ren st nl tps' alpha).trans hJ.2⟩
+          exact ⟨(allocPh_ren st ph recs alpha).trans hJ.1,
+                 (allocNull_ren st nl tps' alpha).trans hJ.2.1,
+                 hJ.2.2⟩
         | envLet nid =>
           rw [hLk] at hJ
           change phP.get (sP.ren nid) = false ∧
-            NTNullBound sP.st nlP (sP.ren nid) (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable
+            NTNullBound sP.st nlP (sP.ren nid) (HList.lookup x (HList.append (unmarkGuarded tps) Γ)).nullable ∧
+            ((HList.lookup x (HList.append (unmarkGuarded tps) Γ)).guarded = true →
+              (HList.lookup (sP.ren nid) sP.st.nts).vars = [])
           rw [lookup_append_inr x hSp (unmarkGuarded tps) Γ]
-          exact ⟨(allocPh_ren st ph recs nid).trans hJ.1, allocPlaceholders_ntNullPres tps' nid _ hJ.2⟩
+          exact ⟨(allocPh_ren st ph recs nid).trans hJ.1,
+                 allocPlaceholders_ntNullPres tps' nid _ hJ.2.1,
+                 fun hG => allocPlaceholders_ntVarsEmptyPres recs nid (hJ.2.2 hG)⟩
     rcases normRecBinds_sound hRec sP.st phP nlP recEnv hStP hRecEnvSyn with ⟨_, _, _, hB⟩
     exact norm_fixRec_sound st ph nl Γ env (annRecChecked_hasType hRec) hEq hGuard
       (DGNFNorm.normRecBinds sP.st recEnv annBinds) hB
@@ -169,8 +182,10 @@ theorem normRecBinds_sound :
         nullPres := fun _ => rfl
         phFresh := fun nid _ => ⟨nid, rfl⟩
         ntNullPres := fun _ _ hB => hB
+        ntVarsEmptyPres := fun _ hE => hE
         valNotPh := fun i => by cases i
         valNullBound := fun i => by cases i
+        valGuarded := fun i => by cases i
         sem := fun _ _ => ⟨fun _ _ => Iff.rfl, fun _ _ _ {_} i => by cases i⟩ }⟩
   | _, Γ, _, _, _, _, .cons (a := a) (arest := arest) hG hRest, st, ph, nl, env, hSt, hEnvSyn => by
     simp only [DGNFNorm.normRecBinds]
@@ -190,6 +205,7 @@ theorem normRecBinds_sound :
           rcases h1.phFresh old1 hP1 with ⟨old0, rfl⟩
           exact ⟨old0, rfl⟩
         ntNullPres := fun nid b hB => h2.ntNullPres (s1.ren nid) b (h1.ntNullPres nid b hB)
+        ntVarsEmptyPres := fun nid hE => h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE)
         valNotPh := fun i => by
           cases i with
           | here => exact (h2.phPres s1.val).trans h1.valNotPh
@@ -198,6 +214,10 @@ theorem normRecBinds_sound :
           cases i with
           | here => exact h2.ntNullPres s1.val a.tp.nullable h1.valNullBound
           | there i' => exact h2.valNullBound i'
+        valGuarded := fun i hG => by
+          cases i with
+          | here => exact h2.ntVarsEmptyPres s1.val (h1.valGuarded hG)
+          | there i' => exact h2.valGuarded i' hG
         sem := fun Φ2 hV2 => by
           have hSem2 := h2.sem Φ2 hV2
           let Φ1 : Oracle Tok s1.st.ntSig := Φ2.pullback s2.ren
@@ -223,92 +243,54 @@ variable {arr : Type → Type → Type} {Tok : Type} {Payload : Tok → Type}
 
 theorem closeNTs_lookup {ntSig loopSig : List Type} :
     {sig : List Type} →
-    {openNTs : HList (OpenNTDef ntSig loopSig arr Tok Payload) sig} →
-    {closedNTs : HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig} →
-    DGNFNorm.closeNTs openNTs = .ok closedNTs →
+    (openNTs : HList (OpenNTDef ntSig loopSig arr Tok Payload) sig) →
     {r : Type} → (nid : Idx sig r) →
-    (HList.lookup nid openNTs).vars = [] ∧
-    HList.lookup nid closedNTs =
+    HList.lookup nid (DGNFNorm.closeNTs openNTs) =
       ⟨(HList.lookup nid openNTs).label, (HList.lookup nid openNTs).terms, (HList.lookup nid openNTs).eps⟩
-  | _ :: _, .cons d ds, closedNTs, hOk, _, nid => by
-    simp only [DGNFNorm.closeNTs] at hOk
-    cases hV : d.vars.isEmpty with
-    | false => simp [hV] at hOk
-    | true =>
-      simp only [hV, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
-      cases hR : DGNFNorm.closeNTs ds with
-      | error _ => simp [hR, bind, Except.bind] at hOk
-      | ok rest =>
-        simp only [hR, bind, Except.bind, Except.ok.injEq] at hOk
-        subst hOk
-        cases nid with
-        | here => exact ⟨List.isEmpty_iff.mp hV, rfl⟩
-        | there i' => exact closeNTs_lookup hR i'
+  | _ :: _, .cons _ _, _, .here => rfl
+  | _ :: _, .cons _ ds, _, .there i' => closeNTs_lookup ds i'
 
 theorem closeLoops_lookup {ntSig loopSig : List Type} :
     {sig : List Type} →
-    {openLoops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) sig} →
-    {closedLoops : HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig} →
-    DGNFNorm.closeLoops openLoops = .ok closedLoops →
+    (openLoops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) sig) →
     {acc : Type} → (lid : Idx sig acc) →
-    (HList.lookup lid openLoops).vars = [] ∧
-    HList.lookup lid closedLoops =
+    HList.lookup lid (DGNFNorm.closeLoops openLoops) =
       ⟨(HList.lookup lid openLoops).label, (HList.lookup lid openLoops).elem,
        (HList.lookup lid openLoops).step, (HList.lookup lid openLoops).terms⟩
-  | _ :: _, .cons d ds, closedLoops, hOk, _, lid => by
-    simp only [DGNFNorm.closeLoops] at hOk
-    cases hV : d.vars.isEmpty with
-    | false => simp [hV] at hOk
-    | true =>
-      simp only [hV, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
-      cases hR : DGNFNorm.closeLoops ds with
-      | error _ => simp [hR, bind, Except.bind] at hOk
-      | ok rest =>
-        simp only [hR, bind, Except.bind, Except.ok.injEq] at hOk
-        subst hOk
-        cases lid with
-        | here => exact ⟨List.isEmpty_iff.mp hV, rfl⟩
-        | there i' => exact closeLoops_lookup hR i'
+  | _ :: _, .cons _ _, _, .here => rfl
+  | _ :: _, .cons _ ds, _, .there i' => closeLoops_lookup ds i'
 
 mutual
 theorem closed_NT_to_open
-    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α}
-    {closedNTs : HList (ClosedNTDef st.ntSig st.loopSig arr Tok Payload) st.ntSig}
-    {closedLoops : HList (ClosedLoopDef st.ntSig st.loopSig arr Tok Payload) st.loopSig}
-    (hNTs : DGNFNorm.closeNTs st.nts = .ok closedNTs)
-    (hLoops : DGNFNorm.closeLoops st.loops = .ok closedLoops) :
+    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α} :
     {r : Type} → {nid : Idx st.ntSig r} → {w : List Tok} →
-    MatchesDGNF_NT ⟨st.ntSig, st.loopSig, start, closedNTs, closedLoops⟩ nid w →
+    MatchesDGNF_NT ⟨st.ntSig, st.loopSig, start, DGNFNorm.closeNTs st.nts, DGNFNorm.closeLoops st.loops⟩ nid w →
     MatchesOpen_NT st (Oracle.empty Tok st.ntSig) nid w
   | _, nid, _, .eps hE => by
     rw [matchesOpen_NT_iff]
     refine .inr (.inl ⟨?_, rfl⟩)
     dsimp only at hE
-    rw [(closeNTs_lookup hNTs nid).2] at hE
+    rw [closeNTs_lookup st.nts nid] at hE
     dsimp only at hE
     rw [hE]; rfl
   | _, nid, _, .term (tp := tp) hM hS => by
     rw [matchesOpen_NT_iff]
-    rw [(closeNTs_lookup hNTs nid).2] at hM
-    exact .inr (.inr (.inl ⟨tp, hM, _, rfl, closed_Seq_to_open hNTs hLoops hS⟩))
+    rw [closeNTs_lookup st.nts nid] at hM
+    exact .inr (.inr (.inl ⟨tp, hM, _, rfl, closed_Seq_to_open hS⟩))
 
 theorem closed_Loop_to_open
-    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α}
-    {closedNTs : HList (ClosedNTDef st.ntSig st.loopSig arr Tok Payload) st.ntSig}
-    {closedLoops : HList (ClosedLoopDef st.ntSig st.loopSig arr Tok Payload) st.loopSig}
-    (hNTs : DGNFNorm.closeNTs st.nts = .ok closedNTs)
-    (hLoops : DGNFNorm.closeLoops st.loops = .ok closedLoops) :
+    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α} :
     {acc : Type} → {lid : Idx st.loopSig acc} → {w : List Tok} →
-    MatchesDGNF_Loop ⟨st.ntSig, st.loopSig, start, closedNTs, closedLoops⟩ lid w →
+    MatchesDGNF_Loop ⟨st.ntSig, st.loopSig, start, DGNFNorm.closeNTs st.nts, DGNFNorm.closeLoops st.loops⟩ lid w →
     MatchesOpen_Loop st (Oracle.empty Tok st.ntSig) lid w
   | _, lid, _, .nil => (matchesOpen_Loop_iff _ _ lid []).mpr (.inl rfl)
   | _, lid, _, .step (tp := tp) hM hS hR =>
-    have ihS := closed_Seq_to_open hNTs hLoops hS
-    have ihR := closed_Loop_to_open hNTs hLoops hR
+    have ihS := closed_Seq_to_open hS
+    have ihR := closed_Loop_to_open hR
     by
       rw [matchesOpen_Loop_iff]
       refine .inr ⟨tp.tok :: _, _, rfl, ?_, ihR⟩
-      have hLk := (closeLoops_lookup hLoops lid).2
+      have hLk := closeLoops_lookup st.loops lid
       have hGo : ∀ (d : ClosedLoopDef st.ntSig st.loopSig arr Tok Payload _),
           d = ⟨(HList.lookup lid st.loops).label, (HList.lookup lid st.loops).elem,
                (HList.lookup lid st.loops).step, (HList.lookup lid st.loops).terms⟩ →
@@ -323,20 +305,16 @@ theorem closed_Loop_to_open
       exact hGo _ hLk tp hM _ ihS
 
 theorem closed_Seq_to_open
-    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α}
-    {closedNTs : HList (ClosedNTDef st.ntSig st.loopSig arr Tok Payload) st.ntSig}
-    {closedLoops : HList (ClosedLoopDef st.ntSig st.loopSig arr Tok Payload) st.loopSig}
-    (hNTs : DGNFNorm.closeNTs st.nts = .ok closedNTs)
-    (hLoops : DGNFNorm.closeLoops st.loops = .ok closedLoops) :
+    {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α} :
     {x y : Type} → {s : NTSeq st.ntSig st.loopSig arr x y} → {w : List Tok} →
-    MatchesDGNF_Seq ⟨st.ntSig, st.loopSig, start, closedNTs, closedLoops⟩ s w →
+    MatchesDGNF_Seq ⟨st.ntSig, st.loopSig, start, DGNFNorm.closeNTs st.nts, DGNFNorm.closeLoops st.loops⟩ s w →
     MatchesOpen_Seq st (Oracle.empty Tok st.ntSig) s w
   | _, _, _, _, .nil => rfl
-  | _, _, .map _ rest, _, .map h => closed_Seq_to_open hNTs hLoops (s := rest) h
+  | _, _, .map _ rest, _, .map h => closed_Seq_to_open (s := rest) h
   | _, _, _, _, .cons hN hR =>
-      ⟨_, _, rfl, closed_NT_to_open hNTs hLoops hN, closed_Seq_to_open hNTs hLoops hR⟩
+      ⟨_, _, rfl, closed_NT_to_open hN, closed_Seq_to_open hR⟩
   | _, _, _, _, .loop hL hR =>
-      ⟨_, _, rfl, closed_Loop_to_open hNTs hLoops hL, closed_Seq_to_open hNTs hLoops hR⟩
+      ⟨_, _, rfl, closed_Loop_to_open hL, closed_Seq_to_open hR⟩
 end
 
 private theorem matchesSeqN_to_dgnf
@@ -354,11 +332,10 @@ private theorem matchesSeqN_to_dgnf
 
 theorem open_to_closed
     {st : OpenState arr Tok Payload} {α : Type} {start : Idx st.ntSig α}
-    {closedNTs : HList (ClosedNTDef st.ntSig st.loopSig arr Tok Payload) st.ntSig}
-    {closedLoops : HList (ClosedLoopDef st.ntSig st.loopSig arr Tok Payload) st.loopSig}
-    (hNTs : DGNFNorm.closeNTs st.nts = .ok closedNTs)
-    (hLoops : DGNFNorm.closeLoops st.loops = .ok closedLoops) :
-    let g : DGNF arr Tok Payload α := ⟨st.ntSig, st.loopSig, start, closedNTs, closedLoops⟩
+    (hNTVars : ∀ {r} (nid : Idx st.ntSig r), (HList.lookup nid st.nts).vars = [])
+    (hLoopVars : ∀ {acc} (lid : Idx st.loopSig acc), (HList.lookup lid st.loops).vars = []) :
+    let g : DGNF arr Tok Payload α :=
+      ⟨st.ntSig, st.loopSig, start, DGNFNorm.closeNTs st.nts, DGNFNorm.closeLoops st.loops⟩
     (∀ {r} (nid : Idx st.ntSig r) w,
       MatchesOpen_NT st (Oracle.empty Tok st.ntSig) nid w → MatchesDGNF_NT g nid w) ∧
     (∀ {acc} (lid : Idx st.loopSig acc) w,
@@ -371,14 +348,16 @@ theorem open_to_closed
     · cases he : (HList.lookup nid st.nts).eps with
       | none => rw [he] at hE; cases hE
       | some e =>
-        exact .eps (by change (HList.lookup nid closedNTs).eps = some e; rw [(closeNTs_lookup hNTs nid).2]; exact he)
-    · exact .term (by change tp ∈ (HList.lookup nid closedNTs).terms; rw [(closeNTs_lookup hNTs nid).2]; exact hM)
+        exact .eps (by change (HList.lookup nid (DGNFNorm.closeNTs st.nts)).eps = some e
+                       rw [closeNTs_lookup st.nts nid]; exact he)
+    · exact .term (by change tp ∈ (HList.lookup nid (DGNFNorm.closeNTs st.nts)).terms
+                      rw [closeNTs_lookup st.nts nid]; exact hM)
         (matchesSeqN_to_dgnf g tp.seq hS)
-    · rw [(closeNTs_lookup hNTs nid).1] at hM; cases hM
+    · rw [hNTVars nid] at hM; cases hM
   · intro _ _; exact .nil
   · intro acc lid w1 w2 hS hR
     rcases hS with ⟨tp, hM, u, rfl, hSeq⟩ | ⟨vp, hM, _⟩
-    · have hLk := (closeLoops_lookup hLoops lid).2
+    · have hLk := closeLoops_lookup st.loops lid
       have hBuild : ∀ (d : ClosedLoopDef st.ntSig st.loopSig arr Tok Payload acc),
           HList.lookup lid g.loops = d →
           (∃ tp' : TermProd st.ntSig st.loopSig arr Tok Payload d.elem,
@@ -387,85 +366,107 @@ theorem open_to_closed
         intro d hd ⟨tp', hM', hT', hS'⟩
         subst hd; rw [← hT']; exact .step hM' hS' hR
       apply hBuild _ rfl
-      change ∃ tp' : TermProd _ _ _ _ _ (HList.lookup lid closedLoops).elem, _
+      change ∃ tp' : TermProd _ _ _ _ _ (HList.lookup lid (DGNFNorm.closeLoops st.loops)).elem, _
       rw [hLk]
       exact ⟨tp, hM, rfl, matchesSeqN_to_dgnf g tp.seq hSeq⟩
-    · rw [(closeLoops_lookup hLoops lid).1] at hM; cases hM
+    · rw [hLoopVars lid] at hM; cases hM
+
+/--
+**No Leftover Placeholders (`norm_no_leftover_vars`, `flap` Lemma 3.4 / Theorem 3.3)**:
+Normalizing any closed `CheckedGrammar` eliminates every placeholder variable production
+from every nonterminal and loop definition, justifying the totality of `DGNFNorm.normalize`.
+-/
+theorem norm_no_leftover_vars [DecidableEq Tok] [Action arr]
+    {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
+    let res := DGNFNorm.norm ⟨[], [], .nil, .nil⟩ .nil cg.ann
+    (∀ {r} (nid : Idx res.st.ntSig r), (HList.lookup nid res.st.nts).vars = []) ∧
+    (∀ {acc} (lid : Idx res.st.loopSig acc), (HList.lookup lid res.st.loops).vars = []) := by
+  intro res
+  let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
+  have hInitSt : StateInv initSt (NTPred.empty []) (NTPred.empty []) :=
+    { phEmpty := fun i => by cases i
+      nullImpliesPh := fun i => by cases i
+      ntPureNull := fun i => by cases i
+      loopNoNull := fun l => by cases l
+      ntVarsArePh := fun i => by cases i
+      loopVarsArePh := fun l => by cases l }
+  have hInitEnv : EnvSynInv initSt (NTPred.empty []) (NTPred.empty []) .nil .nil :=
+    fun i => by cases i
+  rcases norm_sound cg.hAnn initSt (NTPred.empty []) (NTPred.empty []) .nil hInitSt hInitEnv with
+    ⟨_, ph', _, hPost⟩
+  have hNoPh : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = false := by
+    intro r nid
+    cases hP : ph'.get nid with
+    | false => rfl
+    | true => rcases hPost.phFresh nid hP with ⟨old, _⟩; cases old
+  refine ⟨fun nid => ?_, fun lid => ?_⟩
+  · cases hV : (HList.lookup nid res.st.nts).vars with
+    | nil => rfl
+    | cons vp _ =>
+      have hPh := hPost.hSt'.ntVarsArePh nid vp (by rw [hV]; exact List.Mem.head _)
+      rw [hNoPh vp.varId] at hPh; cases hPh
+  · cases hV : (HList.lookup lid res.st.loops).vars with
+    | nil => rfl
+    | cons vp _ =>
+      have hPh := hPost.hSt'.loopVarsArePh lid vp (by rw [hV]; exact List.Mem.head _)
+      rw [hNoPh vp.varId] at hPh; cases hPh
 
 /--
 **End-to-End DGNF Normalization Semantic Preservation (`normalize_sound`)**:
-For any closed grammar `g` (including mutually recursive `fixRec`, `letIn`, `foldL`, `foldL1`)
-accepted by `Typecheck.typecheck` and normalized by `DGNFNorm.normalize` into `dgnf`,
-the normalized DGNF grammar accepts the exact same token language as `g`:
+For any closed, typechecked grammar `cg` (including mutually recursive `fixRec`, `letIn`,
+`foldL`, `foldL1`), the total normalizer `DGNFNorm.normalize cg` produces a closed DGNF
+grammar accepting the exact same token language as `cg.raw`:
 ```
-MatchesDGNF dgnf w ↔ MatchesG .nil g w
+MatchesDGNF (DGNFNorm.normalize cg) w ↔ MatchesG .nil cg.raw w
 ```
 -/
-theorem normalize_sound [DecidableEq Tok] [TokenName Tok] [Action arr]
-    {α : Type} {g : Grammar arr Tok Payload [] α}
-    {cg : CheckedGrammar arr Tok Payload α}
-    {dgnf : DGNF arr Tok Payload α}
-    (hTC : Typecheck.typecheck g = .ok cg)
-    (hNorm : DGNFNorm.normalize cg = .ok dgnf)
-    (w : List Tok) :
-    MatchesDGNF dgnf w ↔ MatchesG .nil g w := by
-  rcases typecheck_annChecked hTC with ⟨_, hAnn⟩
-  unfold DGNFNorm.normalize at hNorm
+theorem normalize_sound [DecidableEq Tok] [Action arr]
+    {α : Type} (cg : CheckedGrammar arr Tok Payload α) (w : List Tok) :
+    MatchesDGNF (DGNFNorm.normalize cg) w ↔ MatchesG .nil cg.raw w := by
+  unfold DGNFNorm.normalize
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := DGNFNorm.norm initSt .nil cg.ann
-  change (do
-    let closedNTs ← DGNFNorm.closeNTs res.st.nts
-    let closedLoops ← DGNFNorm.closeLoops res.st.loops
-    Except.ok ({ ntSig := res.st.ntSig, loopSig := res.st.loopSig, start := res.val,
-                 nts := closedNTs, loops := closedLoops } : DGNF arr Tok Payload α)) = .ok dgnf at hNorm
-  cases hNTs : DGNFNorm.closeNTs res.st.nts with
-  | error _ => simp [hNTs, bind, Except.bind] at hNorm
-  | ok closedNTs =>
-    simp only [hNTs, bind, Except.bind] at hNorm
-    cases hLoops : DGNFNorm.closeLoops res.st.loops with
-    | error _ => simp [hLoops] at hNorm
-    | ok closedLoops =>
-      simp only [hLoops, Except.ok.injEq] at hNorm
-      subst hNorm
-      have hInitSt : StateInv initSt (NTPred.empty []) (NTPred.empty []) :=
-        { phEmpty := fun i => by cases i
-          nullImpliesPh := fun i => by cases i
-          ntPureNull := fun i => by cases i
-          loopNoNull := fun i => by cases i }
-      have hInitEnv : EnvSynInv initSt (NTPred.empty []) (NTPred.empty []) .nil .nil :=
-        fun i => by cases i
-      rcases norm_sound hAnn initSt (NTPred.empty []) (NTPred.empty []) .nil hInitSt hInitEnv with
-        ⟨_, ph', _, hPost⟩
-      have hEmptyValid : OracleValid ph' (Oracle.empty Tok res.st.ntSig) := fun _ _ => rfl
-      have hSem := (hPost.sem (Oracle.empty Tok res.st.ntSig) hEmptyValid).2 .nil trivial (fun i => by cases i) w
-      have hClosedIff : MatchesDGNF ⟨res.st.ntSig, res.st.loopSig, res.val, closedNTs, closedLoops⟩ w ↔
-          MatchesOpen_NT res.st (Oracle.empty Tok res.st.ntSig) res.val w :=
-        ⟨closed_NT_to_open hNTs hLoops, (open_to_closed hNTs hLoops).1 res.val w⟩
-      exact hClosedIff.trans hSem
+  have hInitSt : StateInv initSt (NTPred.empty []) (NTPred.empty []) :=
+    { phEmpty := fun i => by cases i
+      nullImpliesPh := fun i => by cases i
+      ntPureNull := fun i => by cases i
+      loopNoNull := fun l => by cases l
+      ntVarsArePh := fun i => by cases i
+      loopVarsArePh := fun l => by cases l }
+  have hInitEnv : EnvSynInv initSt (NTPred.empty []) (NTPred.empty []) .nil .nil :=
+    fun i => by cases i
+  rcases norm_sound cg.hAnn initSt (NTPred.empty []) (NTPred.empty []) .nil hInitSt hInitEnv with
+    ⟨_, ph', _, hPost⟩
+  have hNoVars := norm_no_leftover_vars cg
+  have hEmptyValid : OracleValid ph' (Oracle.empty Tok res.st.ntSig) := fun _ _ => rfl
+  have hSem := (hPost.sem (Oracle.empty Tok res.st.ntSig) hEmptyValid).2 .nil trivial (fun i => by cases i) w
+  have hClosedIff :
+      MatchesDGNF ⟨res.st.ntSig, res.st.loopSig, res.val,
+                   DGNFNorm.closeNTs res.st.nts, DGNFNorm.closeLoops res.st.loops⟩ w ↔
+      MatchesOpen_NT res.st (Oracle.empty Tok res.st.ntSig) res.val w :=
+    ⟨closed_NT_to_open, (open_to_closed hNoVars.1 hNoVars.2).1 res.val w⟩
+  exact hClosedIff.trans hSem
 
 /--
 **Full End-to-End Compilation Pipeline Soundness (`compile_pipeline_sound`)**:
-Composing `normalize_sound` (`Grammar → DGNF`) with `fuse_sound` (`DGNF + CanonicalLexer → FusedGrammar`):
-for any typechecked grammar `g`, normalized to `dgnf`, and fused with a canonical lexer `lex`,
-the fused byte-level parser accepts a byte stream `bs` if and only if `lex` tokenizes `bs`
-into a token stream `ts` accepted by the source grammar `g`.
+Composing total `normalize_sound` (`CheckedGrammar → DGNF`) with `fuse_sound`
+(`DGNF + CanonicalLexer → FusedGrammar`): for any typechecked grammar `cg` fused with
+a canonical lexer `lex`, the fused byte-level parser accepts a byte stream `bs` if and
+only if `lex` tokenizes `bs` into a token stream `ts` accepted by `cg.raw`.
 -/
 theorem compile_pipeline_sound [DecidableEq Tok] [TokenName Tok] [Action arr]
-    {S α : Type} {g : Grammar arr Tok Payload [] α}
-    {cg : CheckedGrammar arr Tok Payload α}
-    {dgnf : DGNF arr Tok Payload α}
+    {S α : Type}
     (lex : CanonicalLexer arr S Tok Payload)
-    (hTC : Typecheck.typecheck g = .ok cg)
-    (hNorm : DGNFNorm.normalize cg = .ok dgnf)
+    (cg : CheckedGrammar arr Tok Payload α)
     (bs : List UInt8) :
-    MatchesFusedWithTrail (Fusion.fuse lex dgnf) bs ↔
-    ∃ ts : List Tok, LexMatches lex bs ts ∧ MatchesG .nil g ts := by
-  rw [fuse_sound lex dgnf bs]
+    MatchesFusedWithTrail (Fusion.fuse lex (DGNFNorm.normalize cg)) bs ↔
+    ∃ ts : List Tok, LexMatches lex bs ts ∧ MatchesG .nil cg.raw ts := by
+  rw [fuse_sound lex (DGNFNorm.normalize cg) bs]
   constructor
   · rintro ⟨ts, hLex, hDGNF⟩
-    exact ⟨ts, hLex, (normalize_sound hTC hNorm ts).mp hDGNF⟩
+    exact ⟨ts, hLex, (normalize_sound cg ts).mp hDGNF⟩
   · rintro ⟨ts, hLex, hG⟩
-    exact ⟨ts, hLex, (normalize_sound hTC hNorm ts).mpr hG⟩
+    exact ⟨ts, hLex, (normalize_sound cg ts).mpr hG⟩
 
 end CloseAndEndToEnd
 end Lasp
