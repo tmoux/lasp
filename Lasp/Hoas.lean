@@ -172,19 +172,19 @@ section StagedHelpers
 
 def ap (gf : Hoas ctx SAct Tok Payload (α → β))
     (ga : Hoas ctx SAct Tok Payload α) : Hoas ctx SAct Tok Payload β :=
-  map ⟨fun (f, a) => f a, .raw "(fun p => p.1 p.2)" true⟩ (seq gf ga)
+  map ⟨fun (f, a) => f a, .app⟩ (seq gf ga)
 
 def countMany (g : Hoas ctx SAct Tok Payload α) : Hoas ctx SAct Tok Payload Int :=
   manyFoldL
-    ⟨fun (n, _) => n + 1, .raw "(fun p => p.1 + (1 : Int))" true⟩
-    ⟨fun _ => (0 : Int), .const "(0 : Int)"⟩
+    ⟨fun (n, _) => n + 1, .raw "(fun p => p.1 + (1 : Int))" true "" "Int"⟩
+    ⟨fun _ => (0 : Int), .const "0" "Int"⟩
     g
 
 /-- Left-associative infix operator chain (`term (op term)*`) in O(1) stack. -/
 def chainl1 (term : Hoas ctx SAct Tok Payload α)
     (op : Hoas ctx SAct Tok Payload (α → α → α)) : Hoas ctx SAct Tok Payload α :=
   foldL1
-    ⟨fun (acc, (f, rhs)) => f acc rhs, .raw "(fun p => p.2.1 p.1 p.2.2)" true⟩
+    ⟨fun (acc, (f, rhs)) => f acc rhs, .raw "(fun p => p.2.1 p.1 p.2.2)" true "" ""⟩
     term
     (seq op term)
 

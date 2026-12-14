@@ -15,7 +15,7 @@ structure ByteSet where
   w1 : UInt64
   w2 : UInt64
   w3 : UInt64
-  deriving BEq, DecidableEq, Repr, Hashable
+  deriving BEq, DecidableEq, Repr, Hashable, Inhabited
 
 namespace ByteSet
 

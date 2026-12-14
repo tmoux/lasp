@@ -18,12 +18,13 @@ namespace Lasp
 inductive ActExpr where
   | id
   | unit
-  | const (src : String)
+  | const (src : String) (codTy : String := "")
   | comp (f g : ActExpr)
   | pair (f g : ActExpr)
   | fst
   | snd
-  | raw (src : String) (usesArg : Bool := true)
+  | app
+  | raw (src : String) (usesArg : Bool := true) (domTy : String := "") (codTy : String := "")
   deriving Repr, BEq, Inhabited
 
 namespace ActExpr
@@ -33,12 +34,13 @@ namespace ActExpr
 def usesArg : ActExpr → Bool
   | .id => true
   | .unit => false
-  | .const _ => false
+  | .const _ _ => false
   | .comp f g => f.usesArg && g.usesArg
   | .pair f g => f.usesArg || g.usesArg
   | .fst => true
   | .snd => true
-  | .raw _ u => u
+  | .app => true
+  | .raw _ u _ _ => u
 
 /-- Smart composition that fuses identities, constants, and dead projections. -/
 def mkComp (f g : ActExpr) : ActExpr :=
@@ -46,7 +48,7 @@ def mkComp (f g : ActExpr) : ActExpr :=
   | .id, g => g
   | f, .id => f
   | .unit, _ => .unit
-  | .const s, _ => .const s
+  | .const s ty, _ => .const s ty
   | .fst, .pair a _ => a
   | .snd, .pair _ b => b
   | f, g => .comp f g
@@ -56,14 +58,16 @@ partial def applySrc (e : ActExpr) (arg : String) : String :=
   match e with
   | .id => arg
   | .unit => "()"
-  | .const s => s!"({s})"
+  | .const s ty =>
+    if ty.isEmpty then s!"({s})" else s!"(({s}) : {ty})"
   | .comp f g =>
     if !f.usesArg then applySrc f "()"
     else applySrc f (applySrc g arg)
   | .pair f g => s!"({applySrc f arg}, {applySrc g arg})"
   | .fst => s!"({arg}).1"
   | .snd => s!"({arg}).2"
-  | .raw s u =>
+  | .app => s!"(({arg}).1 ({arg}).2)"
+  | .raw s u _ _ =>
     if !u then s!"(({s}) ())"
     else s!"(({s}) ({arg}))"
 
@@ -99,14 +103,15 @@ structure SAct (α β : Type) where
 
 namespace SAct
 
-def mkRaw (f : α → β) (src : String) (usesArg : Bool := true) : SAct α β :=
-  ⟨f, .raw src usesArg⟩
+def mkRaw (f : α → β) (src : String) (usesArg : Bool := true)
+    (domTy : String := "") (codTy : String := "") : SAct α β :=
+  ⟨f, .raw src usesArg domTy codTy⟩
 
-def mkConst (v : β) (src : String) : SAct Unit β :=
-  ⟨fun _ => v, .const src⟩
+def mkConst (v : β) (src : String) (codTy : String := "") : SAct Unit β :=
+  ⟨fun _ => v, .const src codTy⟩
 
-def mkConstAny (v : β) (src : String) : SAct α β :=
-  ⟨fun _ => v, .const src⟩
+def mkConstAny (v : β) (src : String) (codTy : String := "") : SAct α β :=
+  ⟨fun _ => v, .const src codTy⟩
 
 end SAct
 
@@ -166,10 +171,13 @@ elab "act%" t:term : term <= expectedType => do
     if β.hasLooseBVars then
       throwError "act%: semantic action must have non-dependent function type α → β, got {fnTy}"
     let src ← exprToFullyQualifiedSrc fnExpr
+    let domTy ← exprToFullyQualifiedSrc α
+    let codTy ← exprToFullyQualifiedSrc β
     let usesArg := match fnExpr with
       | .lam _ _ body _ => body.hasLooseBVar 0
       | _ => true
-    mkAppOptM ``SAct.mkRaw #[some α, some β, some fnExpr, some (toExpr src), some (toExpr usesArg)]
+    mkAppOptM ``SAct.mkRaw #[some α, some β, some fnExpr, some (toExpr src),
+      some (toExpr usesArg), some (toExpr domTy), some (toExpr codTy)]
   | _ =>
     throwError "act%: expected a function of type α → β, got {fnTy}"
 
@@ -189,7 +197,8 @@ elab "const%" t:term : term <= expectedType => do
   let valExpr ← instantiateMVars valExpr
   let β ← inferType valExpr
   let src ← exprToFullyQualifiedSrc valExpr
-  mkAppOptM ``SAct.mkConst #[some β, some valExpr, some (toExpr src)]
+  let codTy ← exprToFullyQualifiedSrc β
+  mkAppOptM ``SAct.mkConst #[some β, some valExpr, some (toExpr src), some (toExpr codTy)]
 
 end ActionElab
 

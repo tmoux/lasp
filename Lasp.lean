@@ -11,6 +11,8 @@ import Lasp.Typecheck
 import Lasp.Error
 import Lasp.DGNF
 import Lasp.Fusion
+import Lasp.Runtime
+import Lasp.Codegen
 import Lasp.Proofs.ByteSet
 import Lasp.Proofs.Regex
 import Lasp.Proofs.Lexer
