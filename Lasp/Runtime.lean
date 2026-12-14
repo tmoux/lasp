@@ -7,7 +7,7 @@ import Lasp.Regex.ByteSet
 Zero-copy, `USize`-indexed runtime primitives for staged `lasp` parsers.
 All hot-path buffer loads use erased proof-carrying `ByteArray.uget` guarded by
 native `USize` (`size_t`) comparisons, compiling to single unchecked C loads
-with zero `Nat` conversions and zero `unsafe`.
+with zero `Nat` conversions, zero boxed closures, and zero `unsafe`.
 -/
 
 namespace Lasp.Runtime
@@ -71,7 +71,7 @@ def mkLut256 (w0 w1 w2 w3 : UInt64) : { tbl : ByteArray // tbl.size = 256 } :=
     · exact USize.le_refl len
   go start 0 s hs
 where
-  @[inline] go (i : USize) (acc : UInt64) (s : USize) (hs : s <= len) : Int :=
+  go (i : USize) (acc : UInt64) (s : USize) (hs : s <= len) : Int :=
     if h : i < s then
       have hlt : i < len := USize.lt_of_lt_of_le h hs
       let b := getByte bs len hlen i hlt
@@ -84,8 +84,12 @@ where
     have h2 := usize_toNat_add_one h
     omega
 
+-- ---------------------------------------------------------------------------
+-- First-Order Zero-Closure Self-Loop Scanners (compiled to tight C `while` loops)
+-- ---------------------------------------------------------------------------
+
 /-- Scan forward while `pos < len` and byte `!= c0`. -/
-@[inline] def scanUntil1 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+def scanUntil1 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 : UInt8) : USize :=
   if h : pos < len then
     if getByte bs len hlen pos h == c0 then pos
@@ -98,7 +102,7 @@ decreasing_by
   omega
 
 /-- Scan forward while `pos < len` and byte `∉ {c0, c1}`. -/
-@[inline] def scanUntil2 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+def scanUntil2 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -112,7 +116,7 @@ decreasing_by
   omega
 
 /-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2}`. -/
-@[inline] def scanUntil3 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+def scanUntil3 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 c2 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -126,7 +130,7 @@ decreasing_by
   omega
 
 /-- Scan forward while `pos < len` and byte `∉ {c0, c1, c2, c3}`. -/
-@[inline] def scanUntil4 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+def scanUntil4 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
     (pos : USize) (c0 c1 c2 c3 : UInt8) : USize :=
   if h : pos < len then
     let b := getByte bs len hlen pos h
@@ -139,11 +143,11 @@ decreasing_by
   have h2 := usize_toNat_add_one h
   omega
 
-/-- Scan forward while `pos < len` and byte satisfies predicate `p`. -/
-@[inline] def scanWhile (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
-    (pos : USize) (p : UInt8 → Bool) : USize :=
+/-- First-order scan while byte `== c`. -/
+def scanWhileEq (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (c : UInt8) : USize :=
   if h : pos < len then
-    if p (getByte bs len hlen pos h) then scanWhile bs len hlen (pos + 1) p
+    if getByte bs len hlen pos h == c then scanWhileEq bs len hlen (pos + 1) c
     else pos
   else pos
 termination_by len.toNat - pos.toNat
@@ -151,5 +155,106 @@ decreasing_by
   have h1 := USize.lt_iff_toNat_lt.mp h
   have h2 := usize_toNat_add_one h
   omega
+
+/-- First-order scan while byte `∈ [lo, hi]` (e.g. `[0-9]*`). -/
+def scanWhileRange (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (lo hi : UInt8) : USize :=
+  if h : pos < len then
+    let b := getByte bs len hlen pos h
+    if lo <= b && b <= hi then scanWhileRange bs len hlen (pos + 1) lo hi
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  have h1 := USize.lt_iff_toNat_lt.mp h
+  have h2 := usize_toNat_add_one h
+  omega
+
+/-- First-order scan while `(b ||| mask) ∈ [lo, hi]` (e.g. `[A-Za-z]*`). -/
+def scanWhileOrRange (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (mask lo hi : UInt8) : USize :=
+  if h : pos < len then
+    let m := getByte bs len hlen pos h ||| mask
+    if lo <= m && m <= hi then scanWhileOrRange bs len hlen (pos + 1) mask lo hi
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  have h1 := USize.lt_iff_toNat_lt.mp h
+  have h2 := usize_toNat_add_one h
+  omega
+
+/-- First-order scan while `b` is in 64-bit register bitmask `(base, mask)` (e.g. `[ \t\r\n]*`). -/
+def scanWhileBitmask64 (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (base : UInt8) (mask : UInt64) : USize :=
+  if h : pos < len then
+    let d := (getByte bs len hlen pos h).toUInt64 - base.toUInt64
+    if d < 64 && ((mask >>> d) &&& 1) != 0 then
+      scanWhileBitmask64 bs len hlen (pos + 1) base mask
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  have h1 := USize.lt_iff_toNat_lt.mp h
+  have h2 := usize_toNat_add_one h
+  omega
+
+/-- First-order scan while `b` is in a 256-byte LUT (e.g. `[A-Za-z0-9_-]*`). -/
+def scanWhileLut (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (tbl : { b : ByteArray // b.size = 256 }) : USize :=
+  if h : pos < len then
+    if lutMem tbl (getByte bs len hlen pos h) then
+      scanWhileLut bs len hlen (pos + 1) tbl
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  have h1 := USize.lt_iff_toNat_lt.mp h
+  have h2 := usize_toNat_add_one h
+  omega
+
+/-- Fast single-loop skipper for `ws+ | #[^\r\n]*` (used by PPM, TOML, Prometheus). -/
+def scanWsAndLineComment (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (pos : USize) (wsBase : UInt8) (wsMask : UInt64) (commentByte : UInt8) : USize :=
+  if h : pos < len then
+    let b := getByte bs len hlen pos h
+    let d := b.toUInt64 - wsBase.toUInt64
+    if d < 64 && ((wsMask >>> d) &&& 1) != 0 then
+      scanWsAndLineComment bs len hlen (pos + 1) wsBase wsMask commentByte
+    else if b == commentByte then
+      let afterComment := scanUntil2 bs len hlen (pos + 1) 10 13
+      scanWsAndLineComment bs len hlen afterComment wsBase wsMask commentByte
+    else pos
+  else pos
+termination_by len.toNat - pos.toNat
+decreasing_by
+  · have h1 := USize.lt_iff_toNat_lt.mp h
+    have h2 := usize_toNat_add_one h
+    omega
+  · have h1 := USize.lt_iff_toNat_lt.mp h
+    have h2 := usize_toNat_add_one h
+    have hGe : ∀ (p : USize), p <= scanUntil2 bs len hlen p 10 13 := by
+      intro p
+      induction hFuel : (len.toNat - p.toNat) generalizing p with
+      | zero =>
+        unfold scanUntil2
+        split
+        · rename_i hlt; have := USize.lt_iff_toNat_lt.mp hlt; omega
+        · exact USize.le_refl p
+      | succ k ih =>
+        unfold scanUntil2
+        split
+        · dsimp only; split
+          · exact USize.le_refl p
+          · rename_i hlt _
+            have hAdd := usize_toNat_add_one hlt
+            have hStep := ih (p + 1) (by have := USize.lt_iff_toNat_lt.mp hlt; omega)
+            have hLe1 : p <= p + 1 := by
+              rw [USize.le_iff_toNat_le, hAdd]; omega
+            exact USize.le_trans hLe1 hStep
+        · exact USize.le_refl p
+    have hAfter := hGe (pos + 1)
+    have hAfterNat := USize.le_iff_toNat_le.mp hAfter
+    omega
 
 end Lasp.Runtime

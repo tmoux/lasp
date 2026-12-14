@@ -475,7 +475,7 @@ private def renderByteSetCond (s : ByteSet) (bVar : String) : GenM String := do
     let lutName ← internLut sFull
     return s!"(Lasp.Runtime.lutMem {lutName} {bVar})"
 
-/-- Render an inline self-loop advance over `ByteSet s` from `posVar`. -/
+/-- Render an inline self-loop advance over `ByteSet s` from `posVar` (100% first-order, zero closures!). -/
 private def renderSelfLoopAdvance (s : ByteSet) (posVar : String) : GenM String := do
   -- If the complement has 1..4 stop bytes, use dedicated `scanUntil{1..4}`!
   let stopBytes := s.compl.toList
@@ -489,8 +489,20 @@ private def renderSelfLoopAdvance (s : ByteSet) (posVar : String) : GenM String 
   | [c0, c1, c2, c3] =>
     return s!"Lasp.Runtime.scanUntil4 bs len hlen {posVar} ({c0.toNat} : UInt8) ({c1.toNat} : UInt8) ({c2.toNat} : UInt8) ({c3.toNat} : UInt8)"
   | _ =>
-    let cond ← renderByteSetCond s "b"
-    return s!"Lasp.Runtime.scanWhile bs len hlen {posVar} (fun b => {cond})"
+    match ByteSet.synthesizePred s with
+    | .empty => return posVar
+    | .any => return "len"
+    | .eq c =>
+      return s!"Lasp.Runtime.scanWhileEq bs len hlen {posVar} ({c.toNat} : UInt8)"
+    | .range lo hi =>
+      return s!"Lasp.Runtime.scanWhileRange bs len hlen {posVar} ({lo.toNat} : UInt8) ({hi.toNat} : UInt8)"
+    | .orRange mask lo hi =>
+      return s!"Lasp.Runtime.scanWhileOrRange bs len hlen {posVar} ({mask.toNat} : UInt8) ({lo.toNat} : UInt8) ({hi.toNat} : UInt8)"
+    | .bitmask64 base mask =>
+      return s!"Lasp.Runtime.scanWhileBitmask64 bs len hlen {posVar} ({base.toNat} : UInt8) ({mask} : UInt64)"
+    | .lut sFull =>
+      let lutName ← internLut sFull
+      return s!"Lasp.Runtime.scanWhileLut bs len hlen {posVar} {lutName}"
 
 private def renderPayloadExpr (pl : PlanPayload) (uses : Bool) (startVar endVar : String) : String :=
   if !uses then
@@ -508,9 +520,32 @@ private def renderPayloadExpr (pl : PlanPayload) (uses : Bool) (startVar endVar 
     | .slice => s!"Lasp.Runtime.sliceBytes bs {startVar} {endVar}"
     | .withFn e => e.applySrc s!"(Lasp.Runtime.sliceBytes bs {startVar} {endVar})"
 
+/-- Check if a `PlanNT` is a single-byte unit leaf NT that can be inlined at call sites. -/
+private def singleByteLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
+    (nid : Nat) : Option (UInt8 × Bool) :=
+  if h : nid < plan.nts.size then
+    let nt := plan.nts[nid]
+    if ntTys[nid]! == .unit && nt.eps.isNone && nt.reject == .bot then
+      match nt.prods with
+      | [prod] =>
+        if prod.seq.isEmpty then
+          match prod.regex with
+          | .bytes s =>
+            match s.toList with
+            | [c] =>
+              if nt.skip == .bot then some (c, false)
+              else if nt.skip == plan.skipRegex && ByteSet.disjoint skipFB s then some (c, true)
+              else none
+            | _ => none
+          | _ => none
+        else none
+      | _ => none
+    else none
+  else none
+
 /-- Render executing a `List PlanStep` starting from `(valVar, posVar)` and returning
     either a raw `USize` (when `retUnit = true`) or `Lasp.Runtime.ParseRes <retTy>`. -/
-private def renderSeqSteps (ntTys : Array TyDesc)
+private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
     (steps : List PlanStep) (valVar posVar : String)
     (retUnit : Bool) (indent : String) (stepCounter : Nat := 0) : String :=
   match steps with
@@ -524,24 +559,37 @@ private def renderSeqSteps (ntTys : Array TyDesc)
       let nextVal := s!"v_{k}"
       let rhs := e.applySrc valVar
       s!"{indent}let {nextVal} := {rhs}\n" ++
-      renderSeqSteps ntTys rest nextVal posVar retUnit indent (k + 1)
+      renderSeqSteps plan ntTys skipFB rest nextVal posVar retUnit indent (k + 1)
     | .consNT nid =>
       let subUnit := ntTys[nid]! == .unit
       let nextPos := s!"p_{k}"
       let nextVal := s!"v_{k}"
       let failExpr := if retUnit then "Lasp.Runtime.failPos len" else "Lasp.Runtime.ParseRes.err"
-      if subUnit then
-        s!"{indent}let {nextPos} := nt_{nid} bs len hlen {posVar}\n" ++
-        s!"{indent}if {nextPos} > len then {failExpr} else\n" ++
-        s!"{indent}let {nextVal} := ({valVar}, ())\n" ++
-        renderSeqSteps ntTys rest nextVal nextPos retUnit indent (k + 1)
-      else
-        let subX := s!"x_{k}"
-        s!"{indent}match nt_{nid} bs len hlen {posVar} with\n" ++
-        s!"{indent}| Lasp.Runtime.ParseRes.err => {failExpr}\n" ++
-        s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {subX} =>\n" ++
-        s!"{indent}  let {nextVal} := ({valVar}, {subX})\n" ++
-        renderSeqSteps ntTys rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
+      match singleByteLeafInfo plan ntTys skipFB nid with
+      | some (c, needsSkip) =>
+        let skipLine := if needsSkip then s!"{indent}let {nextPos}_s := skipWs bs len hlen {posVar}\n" else ""
+        let curP := if needsSkip then s!"{nextPos}_s" else posVar
+        skipLine ++
+        s!"{indent}if h_{k} : {curP} < len then\n" ++
+        s!"{indent}  if Lasp.Runtime.getByte bs len hlen {curP} h_{k} == ({c.toNat} : UInt8) then\n" ++
+        s!"{indent}    let {nextPos} := {curP} + 1\n" ++
+        s!"{indent}    let {nextVal} := ({valVar}, ())\n" ++
+        renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "    ") (k + 1) ++
+        s!"{indent}  else {failExpr}\n" ++
+        s!"{indent}else {failExpr}\n"
+      | none =>
+        if subUnit then
+          s!"{indent}let {nextPos} := nt_{nid} bs len hlen {posVar}\n" ++
+          s!"{indent}if {nextPos} > len then {failExpr} else\n" ++
+          s!"{indent}let {nextVal} := ({valVar}, ())\n" ++
+          renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit indent (k + 1)
+        else
+          let subX := s!"x_{k}"
+          s!"{indent}match nt_{nid} bs len hlen {posVar} with\n" ++
+          s!"{indent}| Lasp.Runtime.ParseRes.err => {failExpr}\n" ++
+          s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {subX} =>\n" ++
+          s!"{indent}  let {nextVal} := ({valVar}, {subX})\n" ++
+          renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
     | .callLoop lid =>
       let nextPos := s!"p_{k}"
       let nextVal := s!"v_{k}"
@@ -549,11 +597,45 @@ private def renderSeqSteps (ntTys : Array TyDesc)
       s!"{indent}match loop_{lid} bs len hlen {posVar} {valVar} with\n" ++
       s!"{indent}| Lasp.Runtime.ParseRes.err => {failExpr}\n" ++
       s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {nextVal} =>\n" ++
-      renderSeqSteps ntTys rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
+      renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
+
+/-- Render a single known production/skip/eps action for an NT directly (used for inlining). -/
+private def renderNTAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
+    (nt : PlanNT) (retUnit : Bool) (hasInlineSkip : Bool)
+    (kind : Option AcceptKind) (startVar endVar : String) (indent : String) : String :=
+  match kind with
+  | some .skip =>
+    if hasInlineSkip then
+      match nt.eps with
+      | some e =>
+        if retUnit then s!"{indent}{startVar}\n"
+        else s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} ({e.applySrc "()"})\n"
+      | none =>
+        if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
+        else s!"{indent}Lasp.Runtime.ParseRes.err\n"
+    else s!"{indent}nt_{nt.ntIdx} bs len hlen {endVar}\n"
+  | some (.prod i) =>
+    match nt.prods[i]? with
+    | some prod =>
+      let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
+      s!"{indent}let tokVal := {plExpr}\n" ++
+      renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit indent
+    | none =>
+      if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
+      else s!"{indent}Lasp.Runtime.ParseRes.err\n"
+  | _ =>
+    match nt.eps with
+    | some e =>
+      if retUnit then s!"{indent}{startVar}\n"
+      else s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} ({e.applySrc "()"})\n"
+    | none =>
+      if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
+      else s!"{indent}Lasp.Runtime.ParseRes.err\n"
 
 /-- Render the `finish` dispatcher for an NT (dispatching on winning `bestKind`, `tokStart`, `bestPos`). -/
-private def renderNTFinish (ntTys : Array TyDesc) (nt : PlanNT)
-    (retUnit : Bool) (hasInlineSkip : Bool) (kindVar startVar endVar : String) (indent : String) : String :=
+private def renderNTFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
+    (nt : PlanNT) (retUnit : Bool) (hasInlineSkip : Bool)
+    (kindVar startVar endVar : String) (indent : String) : String :=
   let epsFallback :=
     match nt.eps with
     | some e =>
@@ -568,9 +650,9 @@ private def renderNTFinish (ntTys : Array TyDesc) (nt : PlanNT)
     let mut acc := ""
     let mut i := 0
     for prod in nt.prods do
-      let code := i + 3 -- 0 = none, 1 = skip, 2 = reject, 3+i = prod i
+      let code := i + 3
       let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
-      let body := renderSeqSteps ntTys prod.seq "tokVal" endVar retUnit (indent ++ "  ")
+      let body := renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit (indent ++ "  ")
       acc := acc ++ s!"{indent}| {code} =>\n{indent}  let tokVal := {plExpr}\n{body}"
       i := i + 1
     return acc
@@ -579,49 +661,78 @@ private def renderNTFinish (ntTys : Array TyDesc) (nt : PlanNT)
   prodBranches ++
   s!"{indent}| _ => {epsFallback}\n"
 
+/-- Render a single known production/skip/exit action for a Loop directly (used for inlining). -/
+private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
+    (l : PlanLoop) (hasInlineSkip : Bool)
+    (kind : Option AcceptKind) (startVar endVar : String) (indent : String) : String :=
+  let rec emitLoopSeq (steps : List PlanStep) (vVar pVar : String) (ind : String) (k : Nat) : String :=
+    match steps with
+    | [] =>
+      let nextAcc := l.step.applySrc s!"(acc, {vVar})"
+      s!"{ind}loop_{l.loopIdx} bs len hlen {pVar} ({nextAcc})\n"
+    | step :: rest =>
+      match step with
+      | .map e =>
+        s!"{ind}let v_{k} := {e.applySrc vVar}\n" ++
+        emitLoopSeq rest s!"v_{k}" pVar ind (k + 1)
+      | .consNT nid =>
+        match singleByteLeafInfo plan ntTys skipFB nid with
+        | some (c, needsSkip) =>
+          let skipLine := if needsSkip then s!"{ind}let p_{k}_s := skipWs bs len hlen {pVar}\n" else ""
+          let curP := if needsSkip then s!"p_{k}_s" else pVar
+          skipLine ++
+          s!"{ind}if h_{k} : {curP} < len then\n" ++
+          s!"{ind}  if Lasp.Runtime.getByte bs len hlen {curP} h_{k} == ({c.toNat} : UInt8) then\n" ++
+          s!"{ind}    let p_{k} := {curP} + 1\n" ++
+          s!"{ind}    let v_{k} := ({vVar}, ())\n" ++
+          emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "    ") (k + 1) ++
+          s!"{ind}  else Lasp.Runtime.ParseRes.err\n" ++
+          s!"{ind}else Lasp.Runtime.ParseRes.err\n"
+        | none =>
+          let subUnit := ntTys[nid]! == .unit
+          if subUnit then
+            s!"{ind}let p_{k} := nt_{nid} bs len hlen {pVar}\n" ++
+            s!"{ind}if p_{k} > len then Lasp.Runtime.ParseRes.err else\n" ++
+            s!"{ind}let v_{k} := ({vVar}, ())\n" ++
+            emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind (k + 1)
+          else
+            s!"{ind}match nt_{nid} bs len hlen {pVar} with\n" ++
+            s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
+            s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} x_{k} =>\n" ++
+            s!"{ind}  let v_{k} := ({vVar}, x_{k})\n" ++
+            emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
+      | .callLoop lid =>
+        s!"{ind}match loop_{lid} bs len hlen {pVar} {vVar} with\n" ++
+        s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
+        s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} v_{k} =>\n" ++
+        emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
+  match kind with
+  | some .skip =>
+    if hasInlineSkip then s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
+    else s!"{indent}loop_{l.loopIdx} bs len hlen {endVar} acc\n"
+  | some (.prod i) =>
+    match l.prods[i]? with
+    | some prod =>
+      let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
+      s!"{indent}let tokVal := {plExpr}\n" ++
+      emitLoopSeq prod.seq "tokVal" endVar indent 0
+    | none => s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
+  | _ => s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
+
 /-- Render the `finish` dispatcher for a Loop (tail-calls `loop_lid` with updated accumulator!). -/
-private def renderLoopFinish (ntTys : Array TyDesc) (l : PlanLoop)
-    (hasInlineSkip : Bool) (kindVar startVar endVar : String) (indent : String) : String :=
+private def renderLoopFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
+    (l : PlanLoop) (hasInlineSkip : Bool)
+    (kindVar startVar endVar : String) (indent : String) : String :=
   let skipBranch :=
     if hasInlineSkip then ""
     else s!"{indent}| 1 => loop_{l.loopIdx} bs len hlen {endVar} acc\n"
   let prodBranches := Id.run do
     let mut accStr := ""
     let mut i := 0
-    for prod in l.prods do
+    for _ in l.prods do
       let code := i + 3
-      let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
-      -- Execute prod.seq to get `item` and `afterPos`, then tail-call `loop_lid`!
-      let rec emitLoopSeq (steps : List PlanStep) (vVar pVar : String) (ind : String) (k : Nat) : String :=
-        match steps with
-        | [] =>
-          let nextAcc := l.step.applySrc s!"(acc, {vVar})"
-          s!"{ind}loop_{l.loopIdx} bs len hlen {pVar} ({nextAcc})\n"
-        | step :: rest =>
-          match step with
-          | .map e =>
-            s!"{ind}let v_{k} := {e.applySrc vVar}\n" ++
-            emitLoopSeq rest s!"v_{k}" pVar ind (k + 1)
-          | .consNT nid =>
-            let subUnit := ntTys[nid]! == .unit
-            if subUnit then
-              s!"{ind}let p_{k} := nt_{nid} bs len hlen {pVar}\n" ++
-              s!"{ind}if p_{k} > len then Lasp.Runtime.ParseRes.err else\n" ++
-              s!"{ind}let v_{k} := ({vVar}, ())\n" ++
-              emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind (k + 1)
-            else
-              s!"{ind}match nt_{nid} bs len hlen {pVar} with\n" ++
-              s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
-              s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} x_{k} =>\n" ++
-              s!"{ind}  let v_{k} := ({vVar}, x_{k})\n" ++
-              emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
-          | .callLoop lid =>
-            s!"{ind}match loop_{lid} bs len hlen {pVar} {vVar} with\n" ++
-            s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
-            s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} v_{k} =>\n" ++
-            emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
-      let body := emitLoopSeq prod.seq "tokVal" endVar (indent ++ "  ") 0
-      accStr := accStr ++ s!"{indent}| {code} =>\n{indent}  let tokVal := {plExpr}\n{body}"
+      let body := renderLoopAction plan ntTys skipFB l hasInlineSkip (some (.prod i)) startVar endVar (indent ++ "  ")
+      accStr := accStr ++ s!"{indent}| {code} =>\n{body}"
       i := i + 1
     return accStr
   s!"{indent}match {kindVar} with\n" ++
@@ -645,12 +756,24 @@ private def renderEdges (edges : List (ByteSet × Nat)) (bVar : String)
     let restSrc ← renderEdges rest bVar renderDst fallback indent
     return s!"{indent}if {cond} then {renderDst dst}\n{indent}else\n{restSrc}"
 
+/-- Render a chain of `if <cond> then <body_i> else ...` for outgoing DFA transitions (monadic body). -/
+private def renderEdgesM (edges : List (ByteSet × Nat)) (bVar : String)
+    (renderDst : Nat → String → GenM String) (fallback : String → GenM String)
+    (indent : String) : GenM String := do
+  match edges with
+  | [] => fallback indent
+  | (bs, dst) :: rest =>
+    let cond ← renderByteSetCond bs bVar
+    let dstBody ← renderDst dst (indent ++ "  ")
+    let restSrc ← renderEdgesM rest bVar renderDst fallback indent
+    return s!"{indent}if {cond} then\n{dstBody}{indent}else\n{restSrc}"
+
 /-- Emit a standalone shared accumulator-free skip DFA (`skipWs`) for `skipRegex`. -/
 private def renderSkipDFA (skipRegex : Regex) : GenM String := do
   if skipRegex == .bot then
     return "  partial def skipWs (_bs : ByteArray) (_len : USize) (_hlen : _len = _bs.usize) (pos : USize) : USize := pos\n"
   let dfa := buildDFA [] skipRegex .bot
-  -- Fast path: single-class `s+` (2 states: state 0 transitions to state 1 on `s`, state 1 self-loops on `s`)
+  -- Fast path 1: single-class `s+` (2 states: state 0 transitions to state 1 on `s`, state 1 self-loops on `s`)
   if dfa.states.size == 2 then
     let st0 := dfa.states[0]!
     let st1 := dfa.states[1]!
@@ -659,7 +782,30 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
       if dst0 == 1 && st1.selfLoop == some s0 then
         let adv ← renderSelfLoopAdvance s0 "pos"
         return s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n    {adv}\n"
-  -- General multi-state skip DFA (e.g. whitespace OR `#[^\r\n]*` comments)
+  -- Fast path 2: `ws+ | commentByte · [^\r\n]*` (3 states: PPM, TOML, Prometheus)
+  if dfa.states.size == 3 then
+    let st0 := dfa.states[0]!
+    if st0.edges.length == 2 && st0.selfLoop.isNone then
+      let checkPair (eWs eCom : ByteSet × Nat) : Option (UInt8 × UInt64 × UInt8) :=
+        let stWs := dfa.states[eWs.2]!
+        let stCom := dfa.states[eCom.2]!
+        if stWs.edges.isEmpty && stCom.edges.isEmpty &&
+           stWs.accept? == some .skip && stCom.accept? == some .skip &&
+           stWs.selfLoop == some eWs.1 then
+          match ByteSet.synthesizePred eWs.1, eCom.1.toList, stCom.selfLoop with
+          | .bitmask64 base mask, [cByte], some comLoop =>
+            if comLoop.compl.toList == [10, 13] then some (base, mask, cByte)
+            else none
+          | _, _, _ => none
+        else none
+      let e0 := st0.edges[0]!
+      let e1 := st0.edges[1]!
+      match checkPair e0 e1 |>.orElse (fun _ => checkPair e1 e0) with
+      | some (base, mask, cByte) =>
+        return s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
+               s!"    Lasp.Runtime.scanWsAndLineComment bs len hlen pos ({base.toNat} : UInt8) ({mask} : UInt64) ({cByte.toNat} : UInt8)\n"
+      | none => pure ()
+  -- General multi-state skip DFA
   let mut out := ""
   for st in dfa.states do
     let fnName := s!"skip_s{st.id}"
@@ -695,7 +841,13 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
     s!"    skip_s0 bs len hlen pos false pos pos\n"
   return out
 
-/-- Emit all DFA state functions + entry function for one `PlanNT` or `PlanLoop`. -/
+/-- Emit all DFA state functions + entry function for one `PlanNT` or `PlanLoop`.
+    Optimizations:
+    1. Inlines `s0` directly into `prefixName` (eliminating entry wrapper call).
+    2. Inlines leaf states (`id > 0 && edges.isEmpty`) directly at incoming edges.
+    3. When all non-0 states are leaf states (1-hop DFAs like `dyck`, `sexp`, `ppm`,
+       simple token switches), inlines actions directly into `prefixName` with ZERO
+       `_fin` or `_s*` helper functions! -/
 private def renderUnitDFA
     (prefixName : String)
     (extraParams : String)
@@ -703,16 +855,78 @@ private def renderUnitDFA
     (retTyStr : String)
     (dfa : CompiledDFA)
     (finishFn : String → String → String → String → String)
+    (actionFn : Option AcceptKind → String → String → String → String)
     (useSharedSkip : Bool) : GenM String := do
+  let st0 := dfa.states[0]!
+  let isOneHop := st0.selfLoop.isNone && st0.accept?.isNone &&
+    dfa.states.all (fun st => st.id == 0 || st.edges.isEmpty)
+  let posInit :=
+    if useSharedSkip then "    let pos := skipWs bs len hlen pos\n" else ""
+  -- Fast path: 1-hop DFA (all non-0 states are leaf accepting states, e.g. dyck, sexp, ppm, delimiters)
+  -- Emits ONE SINGLE function with ZERO helper calls and ZERO `kind` switch!
+  if isOneHop then
+    let mut body := posInit
+    body := body ++ "    let tokStart := pos\n"
+    if st0.edges.isEmpty then
+      body := body ++ actionFn none "tokStart" "tokStart" "    "
+    else
+      let renderLeaf (dst : Nat) (ind : String) : GenM String := do
+        let stD := dfa.states[dst]!
+        match stD.selfLoop with
+        | some s =>
+          let adv ← renderSelfLoopAdvance s "(pos + 1)"
+          let actBody := actionFn stD.accept? "tokStart" "endPos" ind
+          return s!"{ind}let endPos := {adv}\n{actBody}"
+        | none =>
+          let actBody := actionFn stD.accept? "tokStart" "(pos + 1)" ind
+          return actBody
+      let fallback (ind : String) : GenM String :=
+        return actionFn none "tokStart" "tokStart" ind
+      let edgesSrc ← renderEdgesM st0.edges "b" renderLeaf fallback "      "
+      let eofFallback := actionFn none "tokStart" "tokStart" "      "
+      body := body ++
+        s!"    if h : pos < len then\n" ++
+        s!"      let b := Lasp.Runtime.getByte bs len hlen pos h\n" ++
+        edgesSrc ++
+        s!"    else\n{eofFallback}"
+    return s!"  partial def {prefixName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
+
+  -- General multi-hop DFA: inline leaf states (`id > 0 && edges.isEmpty`) AND inline `s0` into `prefixName`!
   let mut out := ""
-  -- Helper finish function (avoids duplicating sequence code across every DFA state)
   let finishName := s!"{prefixName}_fin"
   let finBody := finishFn "kind" "tokStart" "endPos" "    "
   out := out ++
     s!"  partial def {finishName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
     s!"(tokStart : USize) (kind : UInt32) (endPos : USize){extraParams} : {retTyStr} :=\n{finBody}"
-  -- Emit each DFA state
+
+  let renderTransition (dst : Nat) (nextPosExpr : String) (bkExpr bpExpr : String) (ind : String) : GenM String := do
+    let stD := dfa.states[dst]!
+    if dst > 0 && stD.edges.isEmpty then
+      -- Inline leaf state directly!
+      let (endExpr, prefixLine) ← match stD.selfLoop with
+        | some s =>
+          let adv ← renderSelfLoopAdvance s nextPosExpr
+          pure ("endP", s!"{ind}let endP := {adv}\n")
+        | none => pure (nextPosExpr, "")
+      if !dfa.needsLongestMatch then
+        let code := acceptKindCode stD.accept?
+        let ep := if stD.accept?.isSome then endExpr else "tokStart"
+        return s!"{prefixLine}{ind}{finishName} bs len hlen tokStart ({code} : UInt32) {ep}{extraArgs}\n"
+      else
+        let (bkD, bpD) :=
+          match stD.accept? with
+          | some k => (s!"({acceptKindCode (some k)} : UInt32)", endExpr)
+          | none => (bkExpr, bpExpr)
+        return s!"{prefixLine}{ind}{finishName} bs len hlen tokStart {bkD} {bpD}{extraArgs}\n"
+    else
+      if !dfa.needsLongestMatch then
+        return s!"{ind}{prefixName}_s{dst} bs len hlen tokStart {nextPosExpr}{extraArgs}\n"
+      else
+        return s!"{ind}{prefixName}_s{dst} bs len hlen tokStart {bkExpr} {bpExpr} {nextPosExpr}{extraArgs}\n"
+
+  -- Emit non-leaf states with `id > 0`
   for st in dfa.states do
+    if st.id == 0 || st.edges.isEmpty then continue
     let fnName := s!"{prefixName}_s{st.id}"
     let mut body := ""
     let posAfterSelf ← match st.selfLoop with
@@ -722,61 +936,86 @@ private def renderUnitDFA
         pure "pos"
       | none => pure "pos"
     if !dfa.needsLongestMatch then
-      -- Prefix-free fast path: no `bestKind`/`bestPos` threaded!
-      match st.accept? with
-      | some k =>
-        let code := acceptKindCode (some k)
-        body := body ++ s!"    {finishName} bs len hlen tokStart ({code} : UInt32) {posAfterSelf}{extraArgs}\n"
-      | none =>
-        let failFin := s!"{finishName} bs len hlen tokStart (0 : UInt32) tokStart{extraArgs}"
-        if st.edges.isEmpty then
-          body := body ++ s!"    {failFin}\n"
-        else
-          let edgesSrc ← renderEdges st.edges "b"
-            (fun dst => s!"{prefixName}_s{dst} bs len hlen tokStart ({posAfterSelf} + 1){extraArgs}")
-            failFin
-            "      "
-          body := body ++
-            s!"    if h : {posAfterSelf} < len then\n" ++
-            s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
-            edgesSrc ++
-            s!"    else\n      {failFin}\n"
+      let failFin := s!"{finishName} bs len hlen tokStart (0 : UInt32) tokStart{extraArgs}"
+      let edgesSrc ← renderEdgesM st.edges "b"
+        (fun dst ind => renderTransition dst s!"({posAfterSelf} + 1)" "(0 : UInt32)" "tokStart" ind)
+        (fun ind => return s!"{ind}{failFin}\n")
+        "      "
+      body := body ++
+        s!"    if h : {posAfterSelf} < len then\n" ++
+        s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
+        edgesSrc ++
+        s!"    else\n      {failFin}\n"
       out := out ++
         s!"  partial def {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
         s!"(tokStart : USize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
     else
-      -- General longest-match DFA threading `(bestKind, bestPos)` in registers
       let (bkExpr, bpExpr) :=
         match st.accept? with
         | some k => (s!"({acceptKindCode (some k)} : UInt32)", posAfterSelf)
         | none => ("bestKind", "bestPos")
       let finCall := s!"{finishName} bs len hlen tokStart {bkExpr} {bpExpr}{extraArgs}"
-      if st.edges.isEmpty then
-        body := body ++ s!"    {finCall}\n"
-      else
-        let edgesSrc ← renderEdges st.edges "b"
-          (fun dst => s!"{prefixName}_s{dst} bs len hlen tokStart {bkExpr} {bpExpr} ({posAfterSelf} + 1){extraArgs}")
-          finCall
-          "      "
-        body := body ++
-          s!"    if h : {posAfterSelf} < len then\n" ++
-          s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
-          edgesSrc ++
-          s!"    else\n      {finCall}\n"
+      let edgesSrc ← renderEdgesM st.edges "b"
+        (fun dst ind => renderTransition dst s!"({posAfterSelf} + 1)" bkExpr bpExpr ind)
+        (fun ind => return s!"{ind}{finCall}\n")
+        "      "
+      body := body ++
+        s!"    if h : {posAfterSelf} < len then\n" ++
+        s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
+        edgesSrc ++
+        s!"    else\n      {finCall}\n"
       out := out ++
         s!"  partial def {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
         s!"(tokStart : USize) (bestKind : UInt32) (bestPos : USize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
-  -- Entry point for the NT or Loop
-  let posInit :=
-    if useSharedSkip then "    let pos := skipWs bs len hlen pos\n" else ""
-  let entryCall :=
-    if !dfa.needsLongestMatch then
-      s!"    {prefixName}_s0 bs len hlen pos pos{extraArgs}\n"
+
+  -- Entry point `prefixName` with `s0` inlined directly!
+  let mut entryBody := posInit ++ "    let tokStart := pos\n"
+  let posAfterSelf ← match st0.selfLoop with
+    | some s =>
+      let adv ← renderSelfLoopAdvance s "pos"
+      entryBody := entryBody ++ s!"    let pos := {adv}\n"
+      pure "pos"
+    | none => pure "pos"
+  if !dfa.needsLongestMatch then
+    match st0.accept? with
+    | some k =>
+      let code := acceptKindCode (some k)
+      entryBody := entryBody ++ s!"    {finishName} bs len hlen tokStart ({code} : UInt32) {posAfterSelf}{extraArgs}\n"
+    | none =>
+      let failFin := s!"{finishName} bs len hlen tokStart (0 : UInt32) tokStart{extraArgs}"
+      if st0.edges.isEmpty then
+        entryBody := entryBody ++ s!"    {failFin}\n"
+      else
+        let edgesSrc ← renderEdgesM st0.edges "b"
+          (fun dst ind => renderTransition dst s!"({posAfterSelf} + 1)" "(0 : UInt32)" "tokStart" ind)
+          (fun ind => return s!"{ind}{failFin}\n")
+          "      "
+        entryBody := entryBody ++
+          s!"    if h : {posAfterSelf} < len then\n" ++
+          s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
+          edgesSrc ++
+          s!"    else\n      {failFin}\n"
+  else
+    let (bkExpr, bpExpr) :=
+      match st0.accept? with
+      | some k => (s!"({acceptKindCode (some k)} : UInt32)", posAfterSelf)
+      | none => ("(0 : UInt32)", "tokStart")
+    let finCall := s!"{finishName} bs len hlen tokStart {bkExpr} {bpExpr}{extraArgs}"
+    if st0.edges.isEmpty then
+      entryBody := entryBody ++ s!"    {finCall}\n"
     else
-      s!"    {prefixName}_s0 bs len hlen pos (0 : UInt32) pos pos{extraArgs}\n"
+      let edgesSrc ← renderEdgesM st0.edges "b"
+        (fun dst ind => renderTransition dst s!"({posAfterSelf} + 1)" bkExpr bpExpr ind)
+        (fun ind => return s!"{ind}{finCall}\n")
+        "      "
+      entryBody := entryBody ++
+        s!"    if h : {posAfterSelf} < len then\n" ++
+        s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
+        edgesSrc ++
+        s!"    else\n      {finCall}\n"
   out := out ++
     s!"  partial def {prefixName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize){extraParams} : {retTyStr} :=\n" ++
-    posInit ++ entryCall
+    entryBody
   return out
 
 /-- Generate the complete Lean 4 command source for `compile_parser <fnName> (<lex>, <gram>)`. -/
@@ -835,9 +1074,11 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
     -- 1. Shared skipWs helper
     let skipSrc ← renderSkipDFA plan.skipRegex
     mutualBody := mutualBody ++ skipSrc
-    -- 2. Reachable NTs only
+    -- 2. Reachable NTs only (skip single-byte leaf NTs inlined at call sites!)
     for nt in plan.nts do
       if !reachNTs[nt.ntIdx]! then continue
+      if nt.ntIdx != plan.startNT && (singleByteLeafInfo plan ntTys skipFB nt.ntIdx).isSome then
+        continue
       let prodRegexes := nt.prods.map (·.regex)
       let nonSkipAll := prodRegexes.foldl Regex.mkAlt nt.reject
       let canFactorSkip :=
@@ -852,7 +1093,8 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
         if retUnit then "USize"
         else s!"Lasp.Runtime.ParseRes ({ntTys[nt.ntIdx]!.render})"
       let ntSrc ← renderUnitDFA s!"nt_{nt.ntIdx}" "" "" retTyStr dfa
-        (renderNTFinish ntTys nt retUnit canFactorSkip)
+        (renderNTFinish plan ntTys skipFB nt retUnit canFactorSkip)
+        (renderNTAction plan ntTys skipFB nt retUnit canFactorSkip)
         canFactorSkip
       mutualBody := mutualBody ++ ntSrc
     -- 3. Reachable Loops only
@@ -870,7 +1112,8 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       let accTyStr := loopAccTys[l.loopIdx]!.render
       let retTyStr := s!"Lasp.Runtime.ParseRes ({accTyStr})"
       let loopSrc ← renderUnitDFA s!"loop_{l.loopIdx}" s!" (acc : {accTyStr})" " acc" retTyStr dfa
-        (renderLoopFinish ntTys l canFactorSkip)
+        (renderLoopFinish plan ntTys skipFB l canFactorSkip)
+        (renderLoopAction plan ntTys skipFB l canFactorSkip)
         canFactorSkip
       mutualBody := mutualBody ++ loopSrc
     return (mutualBody, totalStates)

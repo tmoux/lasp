@@ -41,26 +41,35 @@ private def padLeft (s : String) (w : Nat) : String :=
   if s.length >= w then s
   else String.ofList (List.replicate (w - s.length) ' ') ++ s
 
+/-- Opaque `IO` barrier preventing LCNF/C loop-invariant code motion of pure parsers. -/
+@[noinline] private def hideInput (bs : ByteArray) : IO ByteArray :=
+  pure bs
+
+/-- Opaque sink preventing dead-code elimination of benchmarked parser results. -/
+@[noinline] private def consumeResult (ref : IO.Ref UInt64) (ok : Bool) : IO Unit := do
+  let v ← ref.get
+  ref.set (v + if ok then 1 else 0)
+
 /-- Benchmark `f input` using adaptive batching to amortize clock overhead,
     returning `(medianUs, minUs, mbPerSec)`. -/
-private def benchFn {α : Type} (f : ByteArray → α) (input : ByteArray)
-    (warmupIters : Nat := 10) (samples : Nat := 15) : IO (Float × Float × Float) := do
-  -- Warmup & measure single iteration cost to choose batch size (~15ms per sample)
+private def benchFn (f : ByteArray → Bool) (input : ByteArray)
+    (sink : IO.Ref UInt64) (warmupIters : Nat := 5) (samples : Nat := 15) :
+    IO (Float × Float × Float) := do
+  -- Warmup & measure single iteration cost to choose batch size (~20ms per sample)
   let t0 ← IO.monoNanosNow
   for _ in [0 : warmupIters] do
-    let r := f input
-    -- Prevent dead-code elimination via IO ref-like side effect check
-    if (pure r : Option α).isNone then IO.println ""
+    let bs ← hideInput input
+    consumeResult sink (f bs)
   let t1 ← IO.monoNanosNow
   let avgNs := max 1 ((t1 - t0) / max 1 warmupIters)
-  let targetSampleNs : Nat := 15_000_000 -- 15 ms per sample
+  let targetSampleNs : Nat := 20_000_000 -- 20 ms per sample
   let batch := max 1 (min 500 (targetSampleNs / avgNs))
   let mut timesNs : Array Nat := Array.mkEmpty samples
   for _ in [0 : samples] do
     let s0 ← IO.monoNanosNow
     for _ in [0 : batch] do
-      let r := f input
-      if (pure r : Option α).isNone then IO.println ""
+      let bs ← hideInput input
+      consumeResult sink (f bs)
     let s1 ← IO.monoNanosNow
     timesNs := timesNs.push ((s1 - s0) / batch)
   let sorted := sortArray timesNs
@@ -93,6 +102,7 @@ private def printStats : IO Unit := do
   showOne "prom"  promLexer  promGrammar
 
 private def runOneBench {α : Type} [BEq α] [Repr α]
+    (sink : IO.Ref UInt64)
     (name : String) (input : ByteArray)
     (fused : ByteArray → Except ParseError α)
     (parsec : ByteArray → Except String α) : IO Float := do
@@ -105,8 +115,8 @@ private def runOneBench {α : Type} [BEq α] [Repr α]
     | .error e => throw <| IO.userError s!"{name} parsec failed: {e}"
   if v1 != v2 then
     throw <| IO.userError s!"{name} mismatch: fused={repr v1} vs parsec={repr v2}"
-  let (fMed, _, fMbps) ← benchFn (fun bs => (fused bs).isOk) input
-  let (pMed, _, pMbps) ← benchFn (fun bs => (parsec bs).isOk) input
+  let (fMed, _, fMbps) ← benchFn (fun bs => (fused bs).isOk) input sink
+  let (pMed, _, pMbps) ← benchFn (fun bs => (parsec bs).isOk) input sink
   let ratio := if fMed > 0.0 then pMed / fMed else 0.0
   let sizeKB := input.size / 1024
   IO.println s!"{padRight name 7} | {padLeft s!"{sizeKB} KB" 6} | {padLeft s!"{formatFixed1 fMed} us" 10} ({padLeft s!"{formatFixed1 fMbps} MB/s" 11}) | {padLeft s!"{formatFixed1 pMed} us" 11} ({padLeft s!"{formatFixed1 pMbps} MB/s" 10}) | {padLeft s!"{formatFixed2 ratio}x" 7}"
@@ -117,19 +127,21 @@ def main (args : List String) : IO Unit := do
   | ["--stats"] => printStats
   | _ =>
     let c ← loadCorpora
+    let sink ← IO.mkRef (0 : UInt64)
     IO.println "Benchmark |  Size  |         lasp-fused         |       Std.Parsec.BA        | Speedup"
     IO.println "----------+--------+----------------------------+----------------------------+--------"
-    let r1 ← runOneBench "http"  c.http  parseHttp  ParsecBaseline.runHttp
-    let r2 ← runOneBench "prom"  c.prom  parseProm  ParsecBaseline.runProm
-    let r3 ← runOneBench "json"  c.json  parseJson  ParsecBaseline.runJson
-    let r4 ← runOneBench "csv"   c.csv   parseCsv   ParsecBaseline.runCsv
-    let r5 ← runOneBench "toml"  c.toml  parseToml  ParsecBaseline.runToml
-    let r6 ← runOneBench "pgn"   c.pgn   parsePgn   ParsecBaseline.runPgn
-    let r7 ← runOneBench "ppm"   c.ppm   parsePpm   ParsecBaseline.runPpm
-    let r8 ← runOneBench "sexp"  c.sexp  parseSexp  ParsecBaseline.runSexp
-    let r9 ← runOneBench "dyck"  c.dyck  parseDyck  ParsecBaseline.runDyck
-    let r10 ← runOneBench "arith" c.arith parseArith ParsecBaseline.runArith
+    let r1 ← runOneBench sink "http"  c.http  parseHttp  ParsecBaseline.runHttp
+    let r2 ← runOneBench sink "prom"  c.prom  parseProm  ParsecBaseline.runProm
+    let r3 ← runOneBench sink "json"  c.json  parseJson  ParsecBaseline.runJson
+    let r4 ← runOneBench sink "csv"   c.csv   parseCsv   ParsecBaseline.runCsv
+    let r5 ← runOneBench sink "toml"  c.toml  parseToml  ParsecBaseline.runToml
+    let r6 ← runOneBench sink "pgn"   c.pgn   parsePgn   ParsecBaseline.runPgn
+    let r7 ← runOneBench sink "ppm"   c.ppm   parsePpm   ParsecBaseline.runPpm
+    let r8 ← runOneBench sink "sexp"  c.sexp  parseSexp  ParsecBaseline.runSexp
+    let r9 ← runOneBench sink "dyck"  c.dyck  parseDyck  ParsecBaseline.runDyck
+    let r10 ← runOneBench sink "arith" c.arith parseArith ParsecBaseline.runArith
     let prod := r1 * r2 * r3 * r4 * r5 * r6 * r7 * r8 * r9 * r10
     let geomean := Float.pow prod 0.1
+    let check ← sink.get
     IO.println "----------+--------+----------------------------+----------------------------+--------"
-    IO.println s!"Geometric mean speedup (lasp-fused vs Std.Internal.Parsec.ByteArray): {formatFixed2 geomean}x"
+    IO.println s!"Geometric mean speedup (lasp-fused vs Std.Internal.Parsec.ByteArray): {formatFixed2 geomean}x (runs={check})"
