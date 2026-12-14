@@ -1,3 +1,8 @@
+import Lean.Data.Json
+import Std.Tactic.BVDecide.LRAT.Parser
+import Lean.Meta.Tactic.BVDecide.External
+import Std.Http.Protocol.H1.Parser
+import Std.Http.Data.URI
 import Lasp
 import LaspBenchLib
 
@@ -198,6 +203,12 @@ private def checkTriple [BEq α] [Repr α] [DecidableEq Tok] [TokenName Tok]
     | .error e => throw <| IO.userError s!"{name} (full) parsec error: {e}"
   assertEq s!"{name} full ({fullCorpus.size} B): lasp-fused == parsec ({repr rFusedF})" rFusedF rParsecF
 
+private partial def stdHdrLoop (acc : Array (String × String)) :
+    Std.Internal.Parsec.ByteArray.Parser (Array (String × String)) := do
+  match ← Std.Http.Protocol.H1.parseSingleHeader {} with
+  | none => return acc
+  | some h => stdHdrLoop (acc.push h)
+
 def main : IO Unit := do
   runNegativeTests
   runByteSetTests
@@ -214,4 +225,148 @@ def main : IO Unit := do
   checkTriple "http"  httpLexer  httpGrammar  parseHttp  ParsecBaseline.runHttp  (genHttp 3) corpora.http
   checkTriple "toml"  tomlLexer  tomlGrammar  parseToml  ParsecBaseline.runToml  (genToml 3) corpora.toml
   checkTriple "prom"  promLexer  promGrammar  parseProm  ParsecBaseline.runProm  (genProm 2) corpora.prom
+  IO.println "=== 5. Drop-In Lean.Json.parse PoC Verification ==="
+  let jsonCases : List (String × String) := [
+    ("null", "null"),
+    ("true", "true"),
+    ("false", "false"),
+    ("empty string", "\"\""),
+    ("plain ascii string", "\"hello, world!\""),
+    ("escapes", "\"a\\nb\\tc\\rd\\\"e\\\\f\\/g\\bh\\fi\""),
+    ("bmp unicode escapes", "\"\\u0041\\u03B1\\u4E2D\""),
+    ("utf8 multibyte", "\"caf\\u00e9 café αβγ 日本語\""),
+    ("utf16 surrogate pair", "\"\\uD83D\\uDE00\""),
+    ("lone surrogates", "\"\\uD800|\\uDC00|\\uD800\\u0041\""),
+    ("ints and negatives", "[0, -0, 1, -42, 987654321012345678]"),
+    ("huge bignums", "[123456789012345678901234567890, -999999999999999999999999.123456789]"),
+    ("floats and exponents", "[0.0, -0.0, 3.14159, 1.23e-4, 1.23E+4, 1e10, -2.5e-2]"),
+    ("empty containers", "{\"a\": [], \"b\": {}, \"c\": [[], {}]}"),
+    ("nested object + dup keys", "{\"x\": 1, \"y\": [true, false, null, {\"k\": \"v\"}], \"x\": 2}")
+  ]
+  for (label, input) in jsonCases do
+    let rStd := Lean.Json.parse input
+    let rLasp := LaspBenchLib.StdJsonPoc.parse input
+    match rStd, rLasp with
+    | .ok j1, .ok j2 =>
+      assertTrue s!"StdJsonPoc == Lean.Json.parse ({label})" (j1 == j2)
+    | _, _ =>
+      throw <| IO.userError s!"StdJsonPoc mismatch on {label}: std={rStd.isOk}, lasp={rLasp.isOk}"
+  let badJsonCases : List (String × String) := [
+    ("trailing comma", "[1,]"),
+    ("leading zero", "01"),
+    ("unescaped newline in string", "\"a\nb\""),
+    ("invalid escape", "\"\\x\""),
+    ("truncated object", "{\"a\": 1"),
+    ("trailing garbage", "123 456")
+  ]
+  for (label, input) in badJsonCases do
+    assertTrue s!"StdJsonPoc rejects {label}" (!(LaspBenchLib.StdJsonPoc.parse input).isOk)
+    assertTrue s!"Lean.Json.parse rejects {label}" (!(Lean.Json.parse input).isOk)
+  -- Prefix parser test on NDJSON stream (all 80 objects of corpora.json!)
+  let rec streamAll (bs : ByteArray) (pos : USize) (acc : Array Lean.Json) (limit : Nat) :
+      IO (Array Lean.Json) := do
+    match limit with
+    | 0 => throw <| IO.userError "prefix JSON stream exceeded limit"
+    | n + 1 =>
+      let mut p := pos
+      while p.toNat < bs.size &&
+          (bs[p.toNat]! == 32 || bs[p.toNat]! == 9 || bs[p.toNat]! == 10 || bs[p.toNat]! == 13) do
+        p := p + 1
+      if p.toNat >= bs.size then return acc
+      match LaspBenchLib.StdJsonPoc.parseJsonPrefix bs p with
+      | .ok (j, p') => streamAll bs p' (acc.push j) n
+      | .error e => throw <| IO.userError s!"parseJsonPrefix failed:\n{e.pretty bs}"
+  let streamed ← streamAll corpora.json 0 #[] 200
+  assertEq s!"parseJsonPrefix streams all objects from corpora.json ({corpora.json.size} B)" streamed.size 80
+  -- Compare every single streamed JSON object AST against Lean.Json.parse!
+  let wrappedJsonStr :=
+    "[" ++ String.intercalate "," (streamed.toList.map Lean.Json.compress) ++ "]"
+  match Lean.Json.parse wrappedJsonStr, LaspBenchLib.StdJsonPoc.parse wrappedJsonStr with
+  | .ok jStd, .ok jLasp =>
+    assertTrue s!"StdJsonPoc == Lean.Json.parse on full {wrappedJsonStr.utf8ByteSize} B JSON corpus" (jStd == jLasp)
+  | e1, e2 =>
+    throw <| IO.userError s!"Full JSON corpus mismatch: std={e1.isOk}, lasp={e2.isOk}"
+  IO.println "=== 6. Drop-In LRAT & SAT Model (bv_decide) Verification ==="
+  let lratSample := (
+    "c synthetic LRAT proof with RUP, RAT, DEL, empty clause\n" ++
+    "10 1 -2 3 0 1 2 3 0\n" ++
+    "11 d 1 2 0\n" ++
+    "12 -4 5 0 3 10 -6 7 8 -9 10 0\n" ++
+    "13 7 0 0\n" ++
+    "14 0 10 12 13 0\n"
+  ).toUTF8
+  match Std.Tactic.BVDecide.LRAT.Parser.Text.parseActions.run lratSample,
+        LaspBenchLib.StdLratPoc.parseLratActions lratSample with
+  | .ok aStd, .ok aLasp =>
+    assertEq "StdLratPoc == LRAT.Parser.Text.parseActions (crafted)" aLasp aStd
+  | e1, e2 =>
+    throw <| IO.userError s!"LRAT mismatch: std={e1.isOk}, lasp={e2.isOk}"
+  let modelSample := (
+    "s SATISFIABLE\n" ++
+    "v 1 -2 3 4 -5 6\n" ++
+    "v -7 8 -9 10 0\n"
+  ).toUTF8
+  match LaspBenchLib.StdLratPoc.StdModelBaseline.parse.run modelSample,
+        LaspBenchLib.StdLratPoc.parseSatModel modelSample with
+  | .ok mStd, .ok mLasp =>
+    assertEq "StdLratPoc == External.ModelParser.parse (crafted)" mLasp mStd
+  | e1, e2 =>
+    throw <| IO.userError s!"SAT Model mismatch: std={e1.isOk}, lasp={e2.isOk}"
+  IO.println "=== 7. Drop-In Std.Http (H1 + URI) Verification ==="
+  let allMethods : List String := [
+    "GET", "HEAD", "DELETE", "TRACE", "ACL", "QUERY", "SEARCH", "BASELINE-CONTROL",
+    "BIND", "CONNECT", "CHECKIN", "CHECKOUT", "COPY", "LABEL", "LINK", "LOCK",
+    "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MKREDIRECTREF", "MKWORKSPACE",
+    "MOVE", "OPTIONS", "ORDERPATCH", "POST", "PUT", "PATCH", "PRI", "PROPFIND",
+    "PROPPATCH", "REBIND", "REPORT", "UNBIND", "UNCHECKOUT", "UNLINK", "UNLOCK",
+    "UPDATEREDIRECTREF", "UPDATE", "VERSION-CONTROL"
+  ]
+  let mut methodsOk := true
+  for mStr in allMethods do
+    let reqLineBs := s!"{mStr} / HTTP/1.1\r\n".toUTF8
+    match (Std.Http.Protocol.H1.parseRequestLine {}).run reqLineBs,
+          LaspBenchLib.StdHttpPoc.parseRequestLine reqLineBs 0,
+          LaspBenchLib.StdHttpPoc.parseMethodPrefix mStr.toUTF8 0 with
+    | .ok hStd, .ok (hLasp, posLasp), .ok (mPref, mEnd) =>
+      if hStd.method != hLasp.method || hStd.method != mPref ||
+          posLasp.toNat != reqLineBs.size || mEnd.toNat != mStr.utf8ByteSize then
+        methodsOk := false
+    | _, _, _ => methodsOk := false
+  assertTrue "StdHttpPoc == Std.Http.Protocol.H1 (all 40 IANA methods)" methodsOk
+  let targetCases : List String := [
+    "/",
+    "/api/v1/users",
+    "/a/b/c/",
+    "/search?q=lean4&page=2&flag",
+    "/v2/items/42?filter=a%20b&sort=desc&empty="
+  ]
+  for tgt in targetCases do
+    let rStd := Std.Http.RequestTarget.parse? tgt
+    let rLasp := LaspBenchLib.StdHttpPoc.parseOriginTarget tgt
+    assertTrue s!"StdHttpPoc == RequestTarget.parse? ({tgt})"
+      (rStd.map reprStr == rLasp.map reprStr && rStd.isSome)
+  let httpReqWithBody := (
+    "POST /api/v2/orders?limit=25&active=true HTTP/1.1\r\n" ++
+    "Host: api.example.com\r\n" ++
+    "User-Agent: lasp-test/1.0\r\n" ++
+    "Content-Type: application/json\r\n" ++
+    "X-Empty:\r\n" ++
+    "X-Trimmed:   hello world  \t\r\n" ++
+    "\r\n" ++
+    "{\"body\":true}"
+  ).toUTF8
+  let stdH1Head : Std.Internal.Parsec.ByteArray.Parser
+      (Std.Http.Request.Head × Array (String × String) × Nat) := do
+    let head ← Std.Http.Protocol.H1.parseRequestLine {}
+    let hdrs ← stdHdrLoop #[]
+    let pos ← fun it => .success it it.idx
+    return (head, hdrs, pos)
+  match stdH1Head.run httpReqWithBody, LaspBenchLib.StdHttpPoc.parseHttpHead httpReqWithBody 0 with
+  | .ok (hStd, hdrsStd, posStd), .ok (hLasp, hdrsLasp, posLasp) =>
+    assertTrue "StdHttpPoc == H1.parseRequestLine (method/version/uri)"
+      (hStd.method == hLasp.method && hStd.version == hLasp.version && reprStr hStd.uri == reprStr hLasp.uri)
+    assertEq "StdHttpPoc == H1.parseSingleHeader loop (headers)" hdrsLasp hdrsStd
+    assertEq "StdHttpPoc == H1 body start offset (prefix preservation)" posLasp.toNat posStd
+  | e1, e2 =>
+    throw <| IO.userError s!"HTTP head mismatch: std={e1.isOk}, lasp={e2.isOk}"
   IO.println "\nALL LASP TESTS PASSED!"

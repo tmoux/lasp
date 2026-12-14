@@ -3,3 +3,6 @@ import LaspBenchLib.Compiled
 import LaspBenchLib.DataGen
 import LaspBenchLib.ParsecBaseline
 import LaspBenchLib.HandwrittenBaseline
+import LaspBenchLib.StdJsonPoc
+import LaspBenchLib.StdLratPoc
+import LaspBenchLib.StdHttpPoc
