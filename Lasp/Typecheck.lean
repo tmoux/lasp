@@ -2,6 +2,7 @@ import Lasp.Ctx
 import Lasp.Grammar
 import Lasp.Token
 import Lasp.Types
+import Lasp.Proofs.Types
 
 /-!
 # Lasp.Typecheck
@@ -320,13 +321,6 @@ private def showTokens [TokenName Tok] (ts : TokSet Tok) : List String :=
 -- Finite-Lattice Termination Infrastructure (Zero-Fuel Kleene Fixed Point)
 -- ---------------------------------------------------------------------------
 
-/-- Full 4-component lattice order on `Tp Tok` (used for Kleene fixed-point monotonicity). -/
-structure TpLe4 (t1 t2 : Tp Tok) : Prop where
-  null  : t1.nullable = true → t2.nullable = true
-  first : ∀ x, x ∈ t1.first → x ∈ t2.first
-  flast : ∀ x, x ∈ t1.flast → x ∈ t2.flast
-  guard : t1.guarded = true → t2.guarded = true
-
 /-- Pointwise lattice order on typing contexts `CtxTp`. -/
 def CtxTpLe : {ctx : List Type} → CtxTp Tok ctx → CtxTp Tok ctx → Prop
   | [], .nil, .nil => True
@@ -367,64 +361,24 @@ def tokensOfCtx : {ctx : List Type} → CtxTp Tok ctx → List Tok
   | [], .nil => []
   | _ :: _, .cons t ts => t.first ++ t.flast ++ tokensOfCtx ts
 
--- TokSet membership helpers (local to `Typecheck` to keep import graph minimal)
-
-private theorem mem_tokSet_insert_iff {a x : Tok} {s : TokSet Tok} :
-    x ∈ TokSet.insert a s ↔ x = a ∨ x ∈ s := by
-  unfold TokSet.insert
-  split
-  · rename_i hCont
-    have hIn : a ∈ s := List.contains_iff_mem.mp hCont
-    exact ⟨fun h => .inr h, fun | .inl rfl => hIn | .inr h => h⟩
-  · simp [List.mem_cons]
-
-private theorem mem_tokSet_union_iff {x : Tok} {s1 s2 : TokSet Tok} :
-    x ∈ TokSet.union s1 s2 ↔ x ∈ s1 ∨ x ∈ s2 := by
-  induction s1 with
-  | nil => simp [TokSet.union]
-  | cons a as ih =>
-    change x ∈ TokSet.insert a (TokSet.union as s2) ↔ x ∈ a :: as ∨ x ∈ s2
-    rw [mem_tokSet_insert_iff, ih, List.mem_cons, or_assoc]
-
 -- Lattice order & bounding lemmas
 
-omit [DecidableEq Tok] in
-private theorem tpLe4_refl (t : Tp Tok) : TpLe4 t t :=
-  ⟨id, fun _ h => h, fun _ h => h, id⟩
-
-omit [DecidableEq Tok] in
-private theorem tpLe4_trans {t1 t2 t3 : Tp Tok} (h12 : TpLe4 t1 t2) (h23 : TpLe4 t2 t3) :
-    TpLe4 t1 t3 :=
-  ⟨fun h => h23.null (h12.null h),
-   fun x h => h23.first x (h12.first x h),
-   fun x h => h23.flast x (h12.flast x h),
-   fun h => h23.guard (h12.guard h)⟩
-
-omit [DecidableEq Tok] in
-private theorem tpLe4_tMin (t : Tp Tok) : TpLe4 Tp.tMin t :=
-  ⟨(fun h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), (fun h => by cases h)⟩
-
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_refl : {ctx : List Type} → (Γ : CtxTp Tok ctx) → CtxTpLe Γ Γ
   | [], .nil => trivial
   | _ :: _, .cons t ts => ⟨tpLe4_refl t, ctxTpLe_refl ts⟩
 
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_trans :
     {ctx : List Type} → {Γ1 Γ2 Γ3 : CtxTp Tok ctx} →
     CtxTpLe Γ1 Γ2 → CtxTpLe Γ2 Γ3 → CtxTpLe Γ1 Γ3
   | [], .nil, .nil, .nil, _, _ => trivial
-  | _ :: _, .cons _ _, .cons _ _, .cons _ _, h12, h23 => by
-    rcases h12 with ⟨h1, r1⟩; rcases h23 with ⟨h2, r2⟩
-    exact ⟨tpLe4_trans h1 h2, ctxTpLe_trans r1 r2⟩
+  | _ :: _, .cons _ _, .cons _ _, .cons _ _, h12, h23 =>
+    ⟨tpLe4_trans h12.1 h23.1, ctxTpLe_trans h12.2 h23.2⟩
 
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_initMin :
     (recs : List Type) → (Γ : CtxTp Tok recs) → CtxTpLe (initMinCtx recs) Γ
   | [], .nil => trivial
   | _ :: rs, .cons t ts => ⟨tpLe4_tMin t, ctxTpLe_initMin rs ts⟩
 
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_lookup :
     {ctx : List Type} → {Γ1 Γ2 : CtxTp Tok ctx} →
     CtxTpLe Γ1 Γ2 → {α : Type} → (i : Idx ctx α) →
@@ -432,37 +386,18 @@ private theorem ctxTpLe_lookup :
   | _ :: _, .cons _ _, .cons _ _, h, _, .here => h.1
   | _ :: _, .cons _ _, .cons _ _, h, _, .there i' => ctxTpLe_lookup h.2 i'
 
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_unmarkGuarded :
     {ctx : List Type} → {Γ1 Γ2 : CtxTp Tok ctx} →
     CtxTpLe Γ1 Γ2 → CtxTpLe (unmarkGuarded Γ1) (unmarkGuarded Γ2)
   | [], .nil, .nil, _ => trivial
-  | _ :: _, .cons _ _, .cons _ _, h => by
-    rcases h with ⟨h1, hr⟩
-    exact ⟨⟨h1.null, h1.first, h1.flast, (fun hn => by cases hn)⟩, ctxTpLe_unmarkGuarded hr⟩
+  | _ :: _, .cons _ _, .cons _ _, h =>
+    ⟨⟨⟨h.1.null, h.1.first, h.1.flast⟩, fun hn => by cases hn⟩, ctxTpLe_unmarkGuarded h.2⟩
 
-omit [DecidableEq Tok] in
 private theorem ctxTpLe_append :
     {xs ys : List Type} → {a1 a2 : CtxTp Tok xs} → {b1 b2 : CtxTp Tok ys} →
     CtxTpLe a1 a2 → CtxTpLe b1 b2 → CtxTpLe (HList.append a1 b1) (HList.append a2 b2)
   | [], _, .nil, .nil, _, _, _, hb => hb
   | _ :: _, _, .cons _ _, .cons _ _, _, _, ha, hb => ⟨ha.1, ctxTpLe_append ha.2 hb⟩
-
-private theorem tpLe4_of_tpEq {t1 t2 : Tp Tok} (h : Tp.tpEq t1 t2 = true) :
-    TpLe4 t1 t2 ∧ TpLe4 t2 t1 := by
-  unfold Tp.tpEq at h
-  simp only [Bool.and_eq_true, beq_iff_eq] at h
-  rcases h with ⟨⟨⟨hNull, hFirst⟩, hFlast⟩, hGuard⟩
-  unfold TokSet.setEq at hFirst hFlast
-  simp only [Bool.and_eq_true, List.all_eq_true] at hFirst hFlast
-  refine ⟨⟨fun hn => hNull ▸ hn,
-           fun x hx => List.contains_iff_mem.mp (hFirst.1 x hx),
-           fun x hx => List.contains_iff_mem.mp (hFlast.1 x hx),
-           fun hg => hGuard ▸ hg⟩,
-          ⟨fun hn => hNull.symm ▸ hn,
-           fun x hx => List.contains_iff_mem.mp (hFirst.2 x hx),
-           fun x hx => List.contains_iff_mem.mp (hFlast.2 x hx),
-           fun hg => hGuard.symm ▸ hg⟩⟩
 
 private theorem ctxTpLe_of_ctxTpEq :
     {ctx : List Type} → {Γ1 Γ2 : CtxTp Tok ctx} →
@@ -473,110 +408,6 @@ private theorem ctxTpLe_of_ctxTpEq :
     have ⟨h1, h2⟩ := tpLe4_of_tpEq h.1
     have ⟨r1, r2⟩ := ctxTpLe_of_ctxTpEq h.2
     exact ⟨⟨h1, r1⟩, ⟨h2, r2⟩⟩
-
-omit [DecidableEq Tok] in
-private theorem isEmpty_of_tpLe4 {t1 t2 : Tp Tok} (hLe : TpLe4 t1 t2)
-    (hE2 : Tp.isEmptyType t2 = true) : Tp.isEmptyType t1 = true := by
-  unfold Tp.isEmptyType TokSet.isEmpty at hE2 ⊢
-  simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at hE2 ⊢
-  rcases hE2 with ⟨⟨hN2, hF2⟩, hFl2⟩
-  refine ⟨⟨?_, ?_⟩, ?_⟩
-  · cases h : t1.nullable with
-    | false => rfl
-    | true => have := hLe.null h; rw [hN2] at this; cases this
-  · cases hf : t1.first with
-    | nil => rfl
-    | cons x _ =>
-      have hx := hLe.first x (by rw [hf]; exact List.Mem.head _)
-      rw [hF2] at hx; cases hx
-  · cases hf : t1.flast with
-    | nil => rfl
-    | cons x _ =>
-      have hx := hLe.flast x (by rw [hf]; exact List.Mem.head _)
-      rw [hFl2] at hx; cases hx
-
-private theorem tpLe4_tConcat {a1 a2 b1 b2 : Tp Tok} (ha : TpLe4 a1 a2) (hb : TpLe4 b1 b2) :
-    TpLe4 (Tp.tConcat a1 b1) (Tp.tConcat a2 b2) := by
-  unfold Tp.tConcat
-  cases hEa1 : Tp.isEmptyType a1 with
-  | true =>
-    simp only [Bool.true_or, ↓reduceIte]
-    split
-    · exact ⟨(fun h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), ha.guard⟩
-    · exact ⟨(fun h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), ha.guard⟩
-  | false =>
-    cases hEb1 : Tp.isEmptyType b1 with
-    | true =>
-      simp only [Bool.or_true, ↓reduceIte]
-      split
-      · exact ⟨(fun h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), ha.guard⟩
-      · exact ⟨(fun h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h), ha.guard⟩
-    | false =>
-      have hEa2 : Tp.isEmptyType a2 = false := by
-        cases h : Tp.isEmptyType a2 with
-        | false => rfl
-        | true => rw [isEmpty_of_tpLe4 ha h] at hEa1; cases hEa1
-      have hEb2 : Tp.isEmptyType b2 = false := by
-        cases h : Tp.isEmptyType b2 with
-        | false => rfl
-        | true => rw [isEmpty_of_tpLe4 hb h] at hEb1; cases hEb1
-      simp only [hEa2, hEb2, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
-      refine ⟨?_, ?_, ?_, ha.guard⟩
-      · intro hn
-        simp only [Bool.and_eq_true] at hn ⊢
-        exact ⟨ha.null hn.1, hb.null hn.2⟩
-      · intro x hx
-        dsimp only at hx ⊢
-        cases hNa1 : a1.nullable with
-        | false =>
-          rw [hNa1] at hx
-          change x ∈ TokSet.union a1.first [] at hx
-          rw [mem_tokSet_union_iff] at hx
-          have hx1 : x ∈ a1.first := hx.elim id (fun h => by cases h)
-          rw [mem_tokSet_union_iff]
-          exact .inl (ha.first x hx1)
-        | true =>
-          have hNa2 := ha.null hNa1
-          rw [hNa1] at hx; rw [hNa2]
-          change x ∈ TokSet.union a1.first b1.first at hx
-          change x ∈ TokSet.union a2.first b2.first
-          rw [mem_tokSet_union_iff] at hx ⊢
-          exact hx.imp (ha.first x) (hb.first x)
-      · intro x hx
-        dsimp only at hx ⊢
-        cases hNb1 : b1.nullable with
-        | false =>
-          rw [hNb1] at hx
-          change x ∈ TokSet.union b1.flast [] at hx
-          rw [mem_tokSet_union_iff] at hx
-          have hx1 : x ∈ b1.flast := hx.elim id (fun h => by cases h)
-          rw [mem_tokSet_union_iff]
-          exact .inl (hb.flast x hx1)
-        | true =>
-          have hNb2 := hb.null hNb1
-          rw [hNb1] at hx; rw [hNb2]
-          change x ∈ TokSet.union b1.flast (TokSet.union b1.first a1.flast) at hx
-          change x ∈ TokSet.union b2.flast (TokSet.union b2.first a2.flast)
-          rw [mem_tokSet_union_iff, mem_tokSet_union_iff] at hx ⊢
-          rcases hx with h1 | h2 | h3
-          · exact .inl (hb.flast x h1)
-          · exact .inr (.inl (hb.first x h2))
-          · exact .inr (.inr (ha.flast x h3))
-
-private theorem tpLe4_tDisj {a1 a2 b1 b2 : Tp Tok} (ha : TpLe4 a1 a2) (hb : TpLe4 b1 b2) :
-    TpLe4 (Tp.tDisj a1 b1) (Tp.tDisj a2 b2) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro hn; simp only [Tp.tDisj, Bool.or_eq_true] at hn ⊢; exact hn.imp ha.null hb.null
-  · intro x hx; simp only [Tp.tDisj, mem_tokSet_union_iff] at hx ⊢; exact hx.imp (ha.first x) (hb.first x)
-  · intro x hx; simp only [Tp.tDisj, mem_tokSet_union_iff] at hx ⊢; exact hx.imp (ha.flast x) (hb.flast x)
-  · intro hg; simp only [Tp.tDisj, Bool.and_eq_true] at hg ⊢; exact ⟨ha.guard hg.1, hb.guard hg.2⟩
-
-private theorem tpLe4_tStar {t1 t2 : Tp Tok} (h : TpLe4 t1 t2) :
-    TpLe4 (Tp.tStar t1) (Tp.tStar t2) := by
-  refine ⟨fun _ => rfl, h.first, ?_, h.guard⟩
-  intro x hx
-  simp only [Tp.tStar, mem_tokSet_union_iff] at hx ⊢
-  exact hx.imp (h.flast x) (h.first x)
 
 -- Token-universe bounding lemmas
 
@@ -649,46 +480,26 @@ private theorem tpBoundedBy_tConcat {U : List Tok} {t1 t2 : Tp Tok}
   unfold Tp.tConcat
   split
   · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-  · refine ⟨?_, ?_⟩
-    · intro x hx
-      dsimp only at hx
-      cases hN1 : t1.nullable with
-      | false =>
-        rw [hN1] at hx
-        change x ∈ TokSet.union t1.first [] at hx
-        rw [mem_tokSet_union_iff] at hx
-        exact hx.elim (h1.1 x) (fun h => by cases h)
-      | true =>
-        rw [hN1] at hx
-        change x ∈ TokSet.union t1.first t2.first at hx
-        rw [mem_tokSet_union_iff] at hx
-        exact hx.elim (h1.1 x) (h2.1 x)
-    · intro x hx
-      dsimp only at hx
-      cases hN2 : t2.nullable with
-      | false =>
-        rw [hN2] at hx
-        change x ∈ TokSet.union t2.flast [] at hx
-        rw [mem_tokSet_union_iff] at hx
-        exact hx.elim (h2.2 x) (fun h => by cases h)
-      | true =>
-        rw [hN2] at hx
-        change x ∈ TokSet.union t2.flast (TokSet.union t2.first t1.flast) at hx
-        rw [mem_tokSet_union_iff, mem_tokSet_union_iff] at hx
-        rcases hx with ha | hb | hc
-        · exact h2.2 x ha
-        · exact h2.1 x hb
-        · exact h1.2 x hc
+  · refine ⟨fun x hx => ?_, fun x hx => ?_⟩
+    · simp [TokSet.mem_union_iff] at hx
+      rcases hx with h | ⟨_, h⟩
+      · exact h1.1 x h
+      · exact h2.1 x h
+    · simp [TokSet.mem_union_iff] at hx
+      rcases hx with h | ⟨_, h | h⟩
+      · exact h2.2 x h
+      · exact h2.1 x h
+      · exact h1.2 x h
 
 private theorem tpBoundedBy_tDisj {U : List Tok} {t1 t2 : Tp Tok}
     (h1 : TpBoundedBy U t1) (h2 : TpBoundedBy U t2) :
     TpBoundedBy U (Tp.tDisj t1 t2) :=
-  ⟨fun x hx => (mem_tokSet_union_iff.mp hx).elim (h1.1 x) (h2.1 x),
-   fun x hx => (mem_tokSet_union_iff.mp hx).elim (h1.2 x) (h2.2 x)⟩
+  ⟨fun x hx => (TokSet.mem_union_iff.mp hx).elim (h1.1 x) (h2.1 x),
+   fun x hx => (TokSet.mem_union_iff.mp hx).elim (h1.2 x) (h2.2 x)⟩
 
 private theorem tpBoundedBy_tStar {U : List Tok} {t : Tp Tok} (h : TpBoundedBy U t) :
     TpBoundedBy U (Tp.tStar t) :=
-  ⟨h.1, fun x hx => (mem_tokSet_union_iff.mp hx).elim (h.2 x) (h.1 x)⟩
+  ⟨h.1, fun x hx => (TokSet.mem_union_iff.mp hx).elim (h.2 x) (h.1 x)⟩
 
 -- Lattice rank termination measure
 
@@ -765,39 +576,34 @@ private theorem tpRank_le_of_le (U : List Tok) {t1 t2 : Tp Tok} (hLe : TpLe4 t1 
     tpRank U t1 ≤ tpRank U t2 := by
   unfold tpRank
   have hF := length_filter_le_of_imp U (fun x => TokSet.mem x t1.first) (fun x => TokSet.mem x t2.first)
-    (fun x _ hx => List.contains_iff_mem.mpr (hLe.first x (List.contains_iff_mem.mp hx)))
+    (fun x _ hx => hLe.first x hx)
   have hFl := length_filter_le_of_imp U (fun x => TokSet.mem x t1.flast) (fun x => TokSet.mem x t2.flast)
-    (fun x _ hx => List.contains_iff_mem.mpr (hLe.flast x (List.contains_iff_mem.mp hx)))
+    (fun x _ hx => hLe.flast x hx)
   have hN : (if t1.nullable then 1 else 0) ≤ (if t2.nullable then 1 else 0) := by
-    cases hn : t1.nullable with
-    | false => simp
-    | true => simp [hLe.null hn]
+    cases hn : t1.nullable with | false => simp | true => simp [hLe.null hn]
   have hG : (if t1.guarded then 1 else 0) ≤ (if t2.guarded then 1 else 0) := by
-    cases hg : t1.guarded with
-    | false => simp
-    | true => simp [hLe.guard hg]
+    cases hg : t1.guarded with | false => simp | true => simp [hLe.guard hg]
   omega
 
 private theorem exists_witness_of_setEq_false {s1 s2 : TokSet Tok}
-    (hSub : ∀ x, x ∈ s1 → x ∈ s2) (hNe : TokSet.setEq s1 s2 = false) :
+    (hSub : ∀ x, TokSet.mem x s1 = true → TokSet.mem x s2 = true) (hNe : TokSet.setEq s1 s2 = false) :
     ∃ x ∈ s2, TokSet.mem x s1 = false := by
   unfold TokSet.setEq at hNe
   have hAll1 : s1.all (fun x => TokSet.mem x s2) = true :=
-    List.all_eq_true.mpr (fun x hx => List.contains_iff_mem.mpr (hSub x hx))
+    List.all_eq_true.mpr (fun x hx => hSub x (TokSet.mem_iff_list_mem x s1 |>.mpr hx))
   change (s1.all (fun x => TokSet.mem x s2) && s2.all (fun x => TokSet.mem x s1)) = false at hNe
   rw [hAll1, Bool.true_and] at hNe
-  have hEx := List.all_eq_false.mp hNe
-  rcases hEx with ⟨x, hx, hFalse⟩
-  exact ⟨x, hx, by cases hm : TokSet.mem x s1 with | false => rfl | true => exact absurd hm hFalse⟩
+  rcases List.all_eq_false.mp hNe with ⟨x, hx, hFalse⟩
+  exact ⟨x, hx, by cases hm : TokSet.mem x s1 <;> simp_all⟩
 
 private theorem tpRank_lt_of_le_ne (U : List Tok) {t1 t2 : Tp Tok}
     (hLe : TpLe4 t1 t2) (hBnd : TpBoundedBy U t2) (hNe : Tp.tpEq t1 t2 = false) :
     tpRank U t1 < tpRank U t2 := by
   unfold tpRank
   have hF := length_filter_le_of_imp U (fun x => TokSet.mem x t1.first) (fun x => TokSet.mem x t2.first)
-    (fun x _ hx => List.contains_iff_mem.mpr (hLe.first x (List.contains_iff_mem.mp hx)))
+    (fun x _ hx => hLe.first x hx)
   have hFl := length_filter_le_of_imp U (fun x => TokSet.mem x t1.flast) (fun x => TokSet.mem x t2.flast)
-    (fun x _ hx => List.contains_iff_mem.mpr (hLe.flast x (List.contains_iff_mem.mp hx)))
+    (fun x _ hx => hLe.flast x hx)
   have hN : (if t1.nullable then 1 else 0) ≤ (if t2.nullable then 1 else 0) := by
     cases hn : t1.nullable with | false => simp | true => simp [hLe.null hn]
   have hG : (if t1.guarded then 1 else 0) ≤ (if t2.guarded then 1 else 0) := by
@@ -812,13 +618,13 @@ private theorem tpRank_lt_of_le_ne (U : List Tok) {t1 t2 : Tp Tok}
     · exact absurd (hn1.trans hn2.symm) hNullNe
   · rcases exists_witness_of_setEq_false hLe.first hFirstNe with ⟨x, hx2, hx1⟩
     have hFLt := length_filter_lt_of_imp U (fun y => TokSet.mem y t1.first) (fun y => TokSet.mem y t2.first)
-      (fun y _ hy => List.contains_iff_mem.mpr (hLe.first y (List.contains_iff_mem.mp hy)))
-      ⟨x, hBnd.1 x hx2, hx1, List.contains_iff_mem.mpr hx2⟩
+      (fun y _ hy => hLe.first y hy)
+      ⟨x, hBnd.1 x hx2, hx1, (TokSet.mem_iff_list_mem x t2.first).mpr hx2⟩
     omega
   · rcases exists_witness_of_setEq_false hLe.flast hFlastNe with ⟨x, hx2, hx1⟩
     have hFlLt := length_filter_lt_of_imp U (fun y => TokSet.mem y t1.flast) (fun y => TokSet.mem y t2.flast)
-      (fun y _ hy => List.contains_iff_mem.mpr (hLe.flast y (List.contains_iff_mem.mp hy)))
-      ⟨x, hBnd.2 x hx2, hx1, List.contains_iff_mem.mpr hx2⟩
+      (fun y _ hy => hLe.flast y hy)
+      ⟨x, hBnd.2 x hx2, hx1, (TokSet.mem_iff_list_mem x t2.flast).mpr hx2⟩
     omega
   · cases hg1 : t1.guarded <;> cases hg2 : t2.guarded
     · exact absurd (hg1.trans hg2.symm) hGuardNe
@@ -919,69 +725,29 @@ decreasing_by
   have hMax := ctxRank_le_max (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps
   omega
 
-private theorem runFixLoop_bounded
+/-- Single well-founded induction principle for `runFixLoop`, shared by boundedness,
+    fixed-point, and Knaster–Tarski least-fixed-point lemmas. -/
+private theorem runFixLoop_ind
     {ctx recs : List Type} {α : Type}
     (idx : Idx recs α)
     {binds : RecBinds arr Tok Payload (recs ++ ctx) recs}
     (recFn : CheckedRecFn binds)
     (Γ : CtxTp Tok ctx)
+    (P : CtxTp Tok recs → CheckedNode Γ (.fixRec binds idx) → Prop)
+    (hBase : ∀ cur res,
+      recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res →
+      ∀ (hEq : ctxTpEq cur res.tps = true) (hGuard : allGuarded res.tps = true),
+      CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps →
+      P cur ⟨.fixRec (CtxTp.lookup idx res.tps) res.ann idx, .fixRec res.hAnn hEq hGuard⟩)
+    (hInd : ∀ cur res out,
+      recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res →
+      P res.tps out → P cur out)
     (cur : CtxTp Tok recs)
     (hBnd : CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur)
     (hStep : ∀ res, recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res → CtxTpLe cur res.tps)
     (out : CheckedNode Γ (.fixRec binds idx))
     (hOk : runFixLoop idx recFn Γ cur hBnd hStep = .ok out) :
-    TpBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) out.ann.tp := by
-  unfold runFixLoop at hOk
-  split at hOk
-  · cases hOk
-  · rename_i res hRes
-    have hAsc : CtxTpLe cur res.tps := hStep res hRes
-    have hBndNext : CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps :=
-      ctxBoundedBy_mono (fun x hx => by
-        rw [tokensOfCtx_append, tokensOfCtx_unmarkGuarded, List.mem_append, List.mem_append] at hx
-        rcases hx with (hC | hG) | hB
-        · exact tokensOfCtx_mem_of_bounded hBnd x hC
-        · exact List.mem_append_left _ hG
-        · exact List.mem_append_right _ hB)
-        (recFn.bounded _ res hRes)
-    split at hOk
-    · split at hOk
-      · injection hOk with hOut; subst hOut
-        exact ctxBoundedBy_lookup hBndNext idx
-      · cases hOk
-    · rename_i hNotEq
-      have hStepNext : ∀ res2, recFn.run (HList.append (unmarkGuarded res.tps) Γ) = .ok res2 →
-          CtxTpLe res.tps res2.tps := fun res2 hRes2 =>
-        recFn.mono _ _ res res2
-          (ctxTpLe_append (ctxTpLe_unmarkGuarded hAsc) (ctxTpLe_refl Γ)) hRes hRes2
-      have hNe : ctxTpEq cur res.tps = false := by
-        cases h : ctxTpEq cur res.tps with | false => rfl | true => exact absurd h hNotEq
-      have hLt := ctxRank_lt_of_le_ne (tokensOfCtx Γ ++ tokensOfRecBinds binds) hAsc hBndNext hNe
-      have hMax := ctxRank_le_max (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps
-      have hDec : maxCtxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) recs -
-                    ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps <
-                  maxCtxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) recs -
-                    ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur := by omega
-      exact runFixLoop_bounded idx recFn Γ res.tps hBndNext hStepNext out hOk
-termination_by maxCtxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) recs -
-               ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur
-decreasing_by exact hDec
-
-private theorem runFixLoop_is_fixpoint
-    {ctx recs : List Type} {α : Type}
-    (idx : Idx recs α)
-    {binds : RecBinds arr Tok Payload (recs ++ ctx) recs}
-    (recFn : CheckedRecFn binds)
-    (Γ : CtxTp Tok ctx)
-    (cur : CtxTp Tok recs)
-    (hBnd : CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur)
-    (hStep : ∀ res, recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res → CtxTpLe cur res.tps)
-    (out : CheckedNode Γ (.fixRec binds idx))
-    (hOk : runFixLoop idx recFn Γ cur hBnd hStep = .ok out) :
-    ∃ (fp : CtxTp Tok recs) (res : CheckedRec (HList.append (unmarkGuarded fp) Γ) binds),
-      recFn.run (HList.append (unmarkGuarded fp) Γ) = .ok res ∧
-      ctxTpEq fp res.tps = true ∧
-      out.ann.tp = CtxTp.lookup idx res.tps := by
+    P cur out := by
   unfold runFixLoop at hOk
   split at hOk
   · cases hOk
@@ -998,8 +764,9 @@ private theorem runFixLoop_is_fixpoint
     split at hOk
     · rename_i hEq
       split at hOk
-      · injection hOk with hOut; subst hOut
-        exact ⟨cur, res, hRes, hEq, rfl⟩
+      · rename_i hGuard
+        injection hOk with hOut; subst hOut
+        exact hBase cur res hRes hEq hGuard hBndNext
       · cases hOk
     · rename_i hNotEq
       have hStepNext : ∀ res2, recFn.run (HList.append (unmarkGuarded res.tps) Γ) = .ok res2 →
@@ -1014,10 +781,52 @@ private theorem runFixLoop_is_fixpoint
                     ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) res.tps <
                   maxCtxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) recs -
                     ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur := by omega
-      exact runFixLoop_is_fixpoint idx recFn Γ res.tps hBndNext hStepNext out hOk
+      exact hInd cur res out hRes
+        (runFixLoop_ind idx recFn Γ P hBase hInd res.tps hBndNext hStepNext out hOk)
 termination_by maxCtxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) recs -
                ctxRank (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur
 decreasing_by exact hDec
+
+private theorem runFixLoop_bounded
+    {ctx recs : List Type} {α : Type}
+    (idx : Idx recs α)
+    {binds : RecBinds arr Tok Payload (recs ++ ctx) recs}
+    (recFn : CheckedRecFn binds)
+    (Γ : CtxTp Tok ctx)
+    (cur : CtxTp Tok recs)
+    (hBnd : CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur)
+    (hStep : ∀ res, recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res → CtxTpLe cur res.tps)
+    (out : CheckedNode Γ (.fixRec binds idx))
+    (hOk : runFixLoop idx recFn Γ cur hBnd hStep = .ok out) :
+    TpBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) out.ann.tp :=
+  runFixLoop_ind idx recFn Γ
+    (fun _ o => TpBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) o.ann.tp)
+    (fun _ _ _ _ _ hBndNext => ctxBoundedBy_lookup hBndNext idx)
+    (fun _ _ _ _ ih => ih)
+    cur hBnd hStep out hOk
+
+private theorem runFixLoop_is_fixpoint
+    {ctx recs : List Type} {α : Type}
+    (idx : Idx recs α)
+    {binds : RecBinds arr Tok Payload (recs ++ ctx) recs}
+    (recFn : CheckedRecFn binds)
+    (Γ : CtxTp Tok ctx)
+    (cur : CtxTp Tok recs)
+    (hBnd : CtxBoundedBy (tokensOfCtx Γ ++ tokensOfRecBinds binds) cur)
+    (hStep : ∀ res, recFn.run (HList.append (unmarkGuarded cur) Γ) = .ok res → CtxTpLe cur res.tps)
+    (out : CheckedNode Γ (.fixRec binds idx))
+    (hOk : runFixLoop idx recFn Γ cur hBnd hStep = .ok out) :
+    ∃ (fp : CtxTp Tok recs) (res : CheckedRec (HList.append (unmarkGuarded fp) Γ) binds),
+      recFn.run (HList.append (unmarkGuarded fp) Γ) = .ok res ∧
+      ctxTpEq fp res.tps = true ∧
+      out.ann.tp = CtxTp.lookup idx res.tps :=
+  runFixLoop_ind idx recFn Γ
+    (fun _ o => ∃ (fp : CtxTp Tok recs) (res : CheckedRec (HList.append (unmarkGuarded fp) Γ) binds),
+      recFn.run (HList.append (unmarkGuarded fp) Γ) = .ok res ∧
+      ctxTpEq fp res.tps = true ∧ o.ann.tp = CtxTp.lookup idx res.tps)
+    (fun cur res hRes hEq _ _ => ⟨cur, res, hRes, hEq, rfl⟩)
+    (fun _ _ _ _ ih => ih)
+    cur hBnd hStep out hOk
 
 /-- Knaster–Tarski least-fixed-point property: `runFixLoop` stays below any pre-fixed point
     under any larger environment `Γ2 ≥ Γ1`. -/
@@ -1036,47 +845,30 @@ private theorem runFixLoop_le_prefixed
     (hCurLe : CtxTpLe cur other)
     (out : CheckedNode Γ1 (.fixRec binds idx))
     (hOk : runFixLoop idx recFn Γ1 cur hBnd hStep = .ok out) :
-    TpLe4 out.ann.tp (CtxTp.lookup idx other) := by
-  unfold runFixLoop at hOk
-  split at hOk
-  · cases hOk
-  · rename_i res hRes
-    have hAsc : CtxTpLe cur res.tps := hStep res hRes
-    have hResLeOther : CtxTpLe res.tps other :=
-      ctxTpLe_trans
-        (recFn.mono _ _ res res2 (ctxTpLe_append (ctxTpLe_unmarkGuarded hCurLe) hΓ) hRes hRes2)
-        hPre
-    have hBndNext : CtxBoundedBy (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) res.tps :=
-      ctxBoundedBy_mono (fun x hx => by
-        rw [tokensOfCtx_append, tokensOfCtx_unmarkGuarded, List.mem_append, List.mem_append] at hx
-        rcases hx with (hC | hG) | hB
-        · exact tokensOfCtx_mem_of_bounded hBnd x hC
-        · exact List.mem_append_left _ hG
-        · exact List.mem_append_right _ hB)
-        (recFn.bounded _ res hRes)
-    split at hOk
-    · split at hOk
-      · injection hOk with hOut; subst hOut
-        exact ctxTpLe_lookup hResLeOther idx
-      · cases hOk
-    · rename_i hNotEq
-      have hStepNext : ∀ resNext, recFn.run (HList.append (unmarkGuarded res.tps) Γ1) = .ok resNext →
-          CtxTpLe res.tps resNext.tps := fun resNext hResNext =>
-        recFn.mono _ _ res resNext
-          (ctxTpLe_append (ctxTpLe_unmarkGuarded hAsc) (ctxTpLe_refl Γ1)) hRes hResNext
-      have hNe : ctxTpEq cur res.tps = false := by
-        cases h : ctxTpEq cur res.tps with | false => rfl | true => exact absurd h hNotEq
-      have hLt := ctxRank_lt_of_le_ne (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) hAsc hBndNext hNe
-      have hMax := ctxRank_le_max (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) res.tps
-      have hDec : maxCtxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) recs -
-                    ctxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) res.tps <
-                  maxCtxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) recs -
-                    ctxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) cur := by omega
-      exact runFixLoop_le_prefixed idx recFn Γ1 Γ2 hΓ other res2 hRes2 hPre
-        res.tps hBndNext hStepNext hResLeOther out hOk
-termination_by maxCtxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) recs -
-               ctxRank (tokensOfCtx Γ1 ++ tokensOfRecBinds binds) cur
-decreasing_by exact hDec
+    TpLe4 out.ann.tp (CtxTp.lookup idx other) :=
+  runFixLoop_ind idx recFn Γ1
+    (fun c o => CtxTpLe c other → TpLe4 o.ann.tp (CtxTp.lookup idx other))
+    (fun _ res hRes _ _ _ hcLe =>
+      ctxTpLe_lookup
+        (ctxTpLe_trans
+          (recFn.mono _ _ res res2 (ctxTpLe_append (ctxTpLe_unmarkGuarded hcLe) hΓ) hRes hRes2)
+          hPre) idx)
+    (fun _ res _ hRes ih hcLe =>
+      ih (ctxTpLe_trans
+        (recFn.mono _ _ res res2 (ctxTpLe_append (ctxTpLe_unmarkGuarded hcLe) hΓ) hRes hRes2)
+        hPre))
+    cur hBnd hStep out hOk hCurLe
+
+private theorem except_bind_eq_ok {ε : Type _} {α β : Type _}
+    {x : Except ε α} {f : α → Except ε β} {b : β} :
+    (x >>= f) = .ok b ↔ ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x <;> simp [bind, Except.bind]
+
+private theorem dite_else_error_eq_ok {ε : Type _} {α : Type _} {p : Prop} [Decidable p]
+    {a : p → Except ε α} {e : ¬ p → ε} {b : α} :
+    ((if h : p then a h else Except.error (e h)) = Except.ok b) ↔
+      ∃ h : p, a h = Except.ok b := by
+  split <;> simp [*]
 
 mutual
 /--
@@ -1088,46 +880,31 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
   | _, _, .eps v =>
     { run := fun _ => .ok ⟨.eps Tp.tEps v, .eps⟩
       bounded := fun _ _ h => by
-        simp only [Except.ok.injEq] at h; subst h
-        exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-      mono := fun _ _ _ _ _ h1 h2 => by
-        simp only [Except.ok.injEq] at h1 h2; subst h1 h2; exact tpLe4_refl _ }
+        cases h; exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+      mono := fun _ _ _ _ _ h1 h2 => by cases h1; cases h2; exact tpLe4_refl _ }
   | _, _, .tok t =>
     { run := fun _ => .ok ⟨.tok (Tp.tTok t) t, .tok⟩
       bounded := fun _ _ h => by
-        simp only [Except.ok.injEq] at h; subst h
-        exact ⟨fun x hx => by simp [tokensOf, List.mem_singleton.mp hx],
-               (fun _ h => by cases h)⟩
-      mono := fun _ _ _ _ _ h1 h2 => by
-        simp only [Except.ok.injEq] at h1 h2; subst h1 h2; exact tpLe4_refl _ }
+        cases h; exact ⟨(fun x hx => by simp [tokensOf, List.mem_singleton.mp hx]), (fun _ h => by cases h)⟩
+      mono := fun _ _ _ _ _ h1 h2 => by cases h1; cases h2; exact tpLe4_refl _ }
   | _, _, .bot =>
     { run := fun _ => .ok ⟨.bot Tp.tBot, .bot⟩
       bounded := fun _ _ h => by
-        simp only [Except.ok.injEq] at h; subst h
-        exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-      mono := fun _ _ _ _ _ h1 h2 => by
-        simp only [Except.ok.injEq] at h1 h2; subst h1 h2; exact tpLe4_refl _ }
+        cases h; exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+      mono := fun _ _ _ _ _ h1 h2 => by cases h1; cases h2; exact tpLe4_refl _ }
   | _, _, .map f g =>
     let fg := checkNodeAux g
     { run := fun Γ => do
         let r ← fg.run Γ
         .ok ⟨.map r.ann.tp f r.ann, .map r.hAnn⟩
       bounded := fun Γ res h => by
-        cases hr : fg.run Γ with
-        | error _ => simp [hr, bind, Except.bind] at h
-        | ok r =>
-          simp only [hr, bind, Except.bind, Except.ok.injEq] at h; subst h
-          exact fg.bounded Γ r hr
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨r, hr, rfl⟩
+        exact fg.bounded Γ r hr
       mono := fun Γ1 Γ2 r1 r2 hΓ h1 h2 => by
-        cases hr1 : fg.run Γ1 with
-        | error _ => simp [hr1, bind, Except.bind] at h1
-        | ok a1 =>
-          simp only [hr1, bind, Except.bind, Except.ok.injEq] at h1; subst h1
-          cases hr2 : fg.run Γ2 with
-          | error _ => simp [hr2, bind, Except.bind] at h2
-          | ok a2 =>
-            simp only [hr2, bind, Except.bind, Except.ok.injEq] at h2; subst h2
-            exact fg.mono Γ1 Γ2 a1 a2 hΓ hr1 hr2 }
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨a1, hr1, rfl⟩; rcases h2 with ⟨a2, hr2, rfl⟩
+        exact fg.mono Γ1 Γ2 a1 a2 hΓ hr1 hr2 }
   | _, _, .seq g1 g2 =>
     let f1 := checkNodeAux g1
     let f2 := checkNodeAux g2
@@ -1141,49 +918,17 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
           let overlap := showTokens (TokSet.inter r1.ann.tp.flast r2.ann.tp.first)
           .error (.notSeparable "sequence" overlap r1.ann.tp.nullable)
       bounded := fun Γ res h => by
-        cases h1 : f1.run Γ with
-        | error _ => simp [h1, bind, Except.bind] at h
-        | ok r1 =>
-          simp only [h1, bind, Except.bind] at h
-          cases h2 : f2.run Γ with
-          | error _ => simp [h2] at h
-          | ok r2 =>
-            simp only [h2] at h
-            split at h
-            · injection h with hRes; subst hRes
-              have hb1 := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.seq g1 g2)) (fun x hx => by
-                simp only [tokensOf, List.mem_append] at hx ⊢
-                rcases hx with hx | hx; exact .inl hx; exact .inr (.inl hx)) (f1.bounded Γ r1 h1)
-              have hb2 := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.seq g1 g2)) (fun x hx => by
-                simp only [tokensOf, List.mem_append] at hx ⊢
-                rcases hx with hx | hx; exact .inl hx; exact .inr (.inr hx)) (f2.bounded Γ r2 h2)
-              exact tpBoundedBy_tConcat hb1 hb2
-            · cases h
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨r1, h1, r2, h2, _, rfl⟩
+        exact tpBoundedBy_tConcat
+          (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (f1.bounded Γ r1 h1))
+          (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (f2.bounded Γ r2 h2))
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases ha1 : f1.run Γ1 with
-        | error _ => simp [ha1, bind, Except.bind] at h1
-        | ok r1a =>
-          simp only [ha1, bind, Except.bind] at h1
-          cases hb1 : f2.run Γ1 with
-          | error _ => simp [hb1] at h1
-          | ok r1b =>
-            simp only [hb1] at h1
-            split at h1
-            · injection h1 with hOut1; subst hOut1
-              cases ha2 : f1.run Γ2 with
-              | error _ => simp [ha2, bind, Except.bind] at h2
-              | ok r2a =>
-                simp only [ha2, bind, Except.bind] at h2
-                cases hb2 : f2.run Γ2 with
-                | error _ => simp [hb2] at h2
-                | ok r2b =>
-                  simp only [hb2] at h2
-                  split at h2
-                  · injection h2 with hOut2; subst hOut2
-                    exact tpLe4_tConcat (f1.mono Γ1 Γ2 r1a r2a hΓ ha1 ha2)
-                                        (f2.mono Γ1 Γ2 r1b r2b hΓ hb1 hb2)
-                  · cases h2
-            · cases h1 }
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨r1a, ha1, r1b, hb1, _, rfl⟩
+        rcases h2 with ⟨r2a, ha2, r2b, hb2, _, rfl⟩
+        exact tpLe4_tConcat (f1.mono Γ1 Γ2 r1a r2a hΓ ha1 ha2)
+                            (f2.mono Γ1 Γ2 r1b r2b hΓ hb1 hb2) }
   | _, _, .alt g1 g2 =>
     let f1 := checkNodeAux g1
     let f2 := checkNodeAux g2
@@ -1197,59 +942,26 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
           let overlap := showTokens (TokSet.inter r1.ann.tp.first r2.ann.tp.first)
           .error (.notApart "alternation" overlap (r1.ann.tp.nullable && r2.ann.tp.nullable))
       bounded := fun Γ res h => by
-        cases h1 : f1.run Γ with
-        | error _ => simp [h1, bind, Except.bind] at h
-        | ok r1 =>
-          simp only [h1, bind, Except.bind] at h
-          cases h2 : f2.run Γ with
-          | error _ => simp [h2] at h
-          | ok r2 =>
-            simp only [h2] at h
-            split at h
-            · injection h with hRes; subst hRes
-              have hb1 := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.alt g1 g2)) (fun x hx => by
-                simp only [tokensOf, List.mem_append] at hx ⊢
-                rcases hx with hx | hx; exact .inl hx; exact .inr (.inl hx)) (f1.bounded Γ r1 h1)
-              have hb2 := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.alt g1 g2)) (fun x hx => by
-                simp only [tokensOf, List.mem_append] at hx ⊢
-                rcases hx with hx | hx; exact .inl hx; exact .inr (.inr hx)) (f2.bounded Γ r2 h2)
-              exact tpBoundedBy_tDisj hb1 hb2
-            · cases h
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨r1, h1, r2, h2, _, rfl⟩
+        exact tpBoundedBy_tDisj
+          (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (f1.bounded Γ r1 h1))
+          (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (f2.bounded Γ r2 h2))
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases ha1 : f1.run Γ1 with
-        | error _ => simp [ha1, bind, Except.bind] at h1
-        | ok r1a =>
-          simp only [ha1, bind, Except.bind] at h1
-          cases hb1 : f2.run Γ1 with
-          | error _ => simp [hb1] at h1
-          | ok r1b =>
-            simp only [hb1] at h1
-            split at h1
-            · injection h1 with hOut1; subst hOut1
-              cases ha2 : f1.run Γ2 with
-              | error _ => simp [ha2, bind, Except.bind] at h2
-              | ok r2a =>
-                simp only [ha2, bind, Except.bind] at h2
-                cases hb2 : f2.run Γ2 with
-                | error _ => simp [hb2] at h2
-                | ok r2b =>
-                  simp only [hb2] at h2
-                  split at h2
-                  · injection h2 with hOut2; subst hOut2
-                    exact tpLe4_tDisj (f1.mono Γ1 Γ2 r1a r2a hΓ ha1 ha2)
-                                      (f2.mono Γ1 Γ2 r1b r2b hΓ hb1 hb2)
-                  · cases h2
-            · cases h1 }
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨r1a, ha1, r1b, hb1, _, rfl⟩
+        rcases h2 with ⟨r2a, ha2, r2b, hb2, _, rfl⟩
+        exact tpLe4_tDisj (f1.mono Γ1 Γ2 r1a r2a hΓ ha1 ha2)
+                          (f2.mono Γ1 Γ2 r1b r2b hΓ hb1 hb2) }
   | _, _, .var i =>
     { run := fun Γ =>
         let tp := CtxTp.lookup i Γ
         .ok ⟨.var tp i, .var⟩
       bounded := fun Γ _ h => by
-        simp only [Except.ok.injEq] at h; subst h
+        cases h
         exact tpBoundedBy_mono (fun x hx => List.mem_append_left _ hx) (tpBoundedBy_lookup_ctx Γ i)
       mono := fun Γ1 Γ2 _ _ hΓ h1 h2 => by
-        simp only [Except.ok.injEq] at h1 h2; subst h1 h2
-        exact ctxTpLe_lookup hΓ i }
+        cases h1; cases h2; exact ctxTpLe_lookup hΓ i }
   | _, _, .letIn g body =>
     let fg := checkNodeAux g
     let fb := checkNodeAux body
@@ -1258,63 +970,35 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
         let rb ← fb.run (.cons rg.ann.tp Γ)
         .ok ⟨.letIn rb.ann.tp rg.ann rb.ann, .letIn rg.hAnn rb.hAnn⟩
       bounded := fun Γ res h => by
-        cases hg : fg.run Γ with
-        | error _ => simp [hg, bind, Except.bind] at h
-        | ok rg =>
-          simp only [hg, bind, Except.bind] at h
-          cases hb : fb.run (.cons rg.ann.tp Γ) with
-          | error _ => simp [hb] at h
-          | ok rb =>
-            simp only [hb, Except.ok.injEq] at h; subst h
-            have hBg := fg.bounded Γ rg hg
-            have hBb := fb.bounded (.cons rg.ann.tp Γ) rb hb
-            exact tpBoundedBy_mono (fun x hx => by
-              simp only [tokensOfCtx, tokensOf, List.mem_append] at hx ⊢
-              rcases hx with ((h1 | h2) | hG) | hBody
-              · exact (List.mem_append.mp (hBg.1 x h1)).imp id Or.inl
-              · exact (List.mem_append.mp (hBg.2 x h2)).imp id Or.inl
-              · exact .inl hG
-              · exact .inr (.inr hBody)) hBb
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨rg, hg, rb, hb, rfl⟩
+        have hBg := fg.bounded Γ rg hg
+        exact tpBoundedBy_mono (fun x hx => by
+          simp only [tokensOfCtx, tokensOf, List.mem_append] at hx ⊢
+          rcases hx with ((h1 | h2) | hG) | hBody
+          · exact (List.mem_append.mp (hBg.1 x h1)).imp id Or.inl
+          · exact (List.mem_append.mp (hBg.2 x h2)).imp id Or.inl
+          · exact .inl hG
+          · exact .inr (.inr hBody)) (fb.bounded (.cons rg.ann.tp Γ) rb hb)
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases hg1 : fg.run Γ1 with
-        | error _ => simp [hg1, bind, Except.bind] at h1
-        | ok rg1 =>
-          simp only [hg1, bind, Except.bind] at h1
-          cases hb1 : fb.run (.cons rg1.ann.tp Γ1) with
-          | error _ => simp [hb1] at h1
-          | ok rb1 =>
-            simp only [hb1, Except.ok.injEq] at h1; subst h1
-            cases hg2 : fg.run Γ2 with
-            | error _ => simp [hg2, bind, Except.bind] at h2
-            | ok rg2 =>
-              simp only [hg2, bind, Except.bind] at h2
-              cases hb2 : fb.run (.cons rg2.ann.tp Γ2) with
-              | error _ => simp [hb2] at h2
-              | ok rb2 =>
-                simp only [hb2, Except.ok.injEq] at h2; subst h2
-                have hGL := fg.mono Γ1 Γ2 rg1 rg2 hΓ hg1 hg2
-                exact fb.mono (.cons rg1.ann.tp Γ1) (.cons rg2.ann.tp Γ2) rb1 rb2 ⟨hGL, hΓ⟩ hb1 hb2 }
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨rg1, hg1, rb1, hb1, rfl⟩
+        rcases h2 with ⟨rg2, hg2, rb2, hb2, rfl⟩
+        exact fb.mono (.cons rg1.ann.tp Γ1) (.cons rg2.ann.tp Γ2) rb1 rb2
+          ⟨fg.mono Γ1 Γ2 rg1 rg2 hΓ hg1 hg2, hΓ⟩ hb1 hb2 }
   | _, _, .label lbl g =>
     let fg := checkNodeAux g
     { run := fun Γ => do
         let r ← fg.run Γ
         .ok ⟨.label r.ann.tp lbl r.ann, .label r.hAnn⟩
       bounded := fun Γ res h => by
-        cases hr : fg.run Γ with
-        | error _ => simp [hr, bind, Except.bind] at h
-        | ok r =>
-          simp only [hr, bind, Except.bind, Except.ok.injEq] at h; subst h
-          exact fg.bounded Γ r hr
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨r, hr, rfl⟩
+        exact fg.bounded Γ r hr
       mono := fun Γ1 Γ2 r1 r2 hΓ h1 h2 => by
-        cases hr1 : fg.run Γ1 with
-        | error _ => simp [hr1, bind, Except.bind] at h1
-        | ok a1 =>
-          simp only [hr1, bind, Except.bind, Except.ok.injEq] at h1; subst h1
-          cases hr2 : fg.run Γ2 with
-          | error _ => simp [hr2, bind, Except.bind] at h2
-          | ok a2 =>
-            simp only [hr2, bind, Except.bind, Except.ok.injEq] at h2; subst h2
-            exact fg.mono Γ1 Γ2 a1 a2 hΓ hr1 hr2 }
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨a1, hr1, rfl⟩; rcases h2 with ⟨a2, hr2, rfl⟩
+        exact fg.mono Γ1 Γ2 a1 a2 hΓ hr1 hr2 }
   | _, _, .foldL step init body =>
     let fb := checkNodeAux body
     { run := fun Γ => do
@@ -1326,30 +1010,14 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
           let overlap := showTokens (TokSet.inter rb.ann.tp.flast st.first)
           .error (.notSeparable "manyFoldL" overlap rb.ann.tp.nullable)
       bounded := fun Γ res h => by
-        cases hb : fb.run Γ with
-        | error _ => simp [hb, bind, Except.bind] at h
-        | ok rb =>
-          simp only [hb, bind, Except.bind] at h
-          split at h
-          · injection h with hRes; subst hRes
-            exact tpBoundedBy_tStar (fb.bounded Γ rb hb)
-          · cases h
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨rb, hb, _, rfl⟩
+        exact tpBoundedBy_tStar (fb.bounded Γ rb hb)
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases hb1 : fb.run Γ1 with
-        | error _ => simp [hb1, bind, Except.bind] at h1
-        | ok rb1 =>
-          simp only [hb1, bind, Except.bind] at h1
-          split at h1
-          · injection h1 with hOut1; subst hOut1
-            cases hb2 : fb.run Γ2 with
-            | error _ => simp [hb2, bind, Except.bind] at h2
-            | ok rb2 =>
-              simp only [hb2, bind, Except.bind] at h2
-              split at h2
-              · injection h2 with hOut2; subst hOut2
-                exact tpLe4_tStar (fb.mono Γ1 Γ2 rb1 rb2 hΓ hb1 hb2)
-              · cases h2
-          · cases h1 }
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨rb1, hb1, _, rfl⟩
+        rcases h2 with ⟨rb2, hb2, _, rfl⟩
+        exact tpLe4_tStar (fb.mono Γ1 Γ2 rb1 rb2 hΓ hb1 hb2) }
   | _, _, .foldL1 step seed body =>
     let fs := checkNodeAux seed
     let fb := checkNodeAux body
@@ -1368,55 +1036,17 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
           let overlap := showTokens (TokSet.inter rb.ann.tp.flast st.first)
           .error (.notSeparable "foldL1 (body*)" overlap rb.ann.tp.nullable)
       bounded := fun Γ res h => by
-        cases hs : fs.run Γ with
-        | error _ => simp [hs, bind, Except.bind] at h
-        | ok rs =>
-          simp only [hs, bind, Except.bind] at h
-          cases hb : fb.run Γ with
-          | error _ => simp [hb] at h
-          | ok rb =>
-            simp only [hb] at h
-            split at h
-            · split at h
-              · injection h with hRes; subst hRes
-                have hBs := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.foldL1 step seed body)) (fun x hx => by
-                  simp only [tokensOf, List.mem_append] at hx ⊢
-                  rcases hx with hx | hx; exact .inl hx; exact .inr (.inl hx)) (fs.bounded Γ rs hs)
-                have hBb := tpBoundedBy_mono (U2 := tokensOfCtx Γ ++ tokensOf (.foldL1 step seed body)) (fun x hx => by
-                  simp only [tokensOf, List.mem_append] at hx ⊢
-                  rcases hx with hx | hx; exact .inl hx; exact .inr (.inr hx)) (fb.bounded Γ rb hb)
-                exact tpBoundedBy_tConcat hBs (tpBoundedBy_tStar hBb)
-              · cases h
-            · cases h
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨rs, hs, rb, hb, _, _, rfl⟩
+        exact tpBoundedBy_tConcat
+          (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (fs.bounded Γ rs hs))
+          (tpBoundedBy_tStar (tpBoundedBy_mono (fun x hx => by simp only [tokensOf, List.mem_append] at hx ⊢; grind) (fb.bounded Γ rb hb)))
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases hs1 : fs.run Γ1 with
-        | error _ => simp [hs1, bind, Except.bind] at h1
-        | ok rs1 =>
-          simp only [hs1, bind, Except.bind] at h1
-          cases hb1 : fb.run Γ1 with
-          | error _ => simp [hb1] at h1
-          | ok rb1 =>
-            simp only [hb1] at h1
-            split at h1
-            · split at h1
-              · injection h1 with hOut1; subst hOut1
-                cases hs2 : fs.run Γ2 with
-                | error _ => simp [hs2, bind, Except.bind] at h2
-                | ok rs2 =>
-                  simp only [hs2, bind, Except.bind] at h2
-                  cases hb2 : fb.run Γ2 with
-                  | error _ => simp [hb2] at h2
-                  | ok rb2 =>
-                    simp only [hb2] at h2
-                    split at h2
-                    · split at h2
-                      · injection h2 with hOut2; subst hOut2
-                        exact tpLe4_tConcat (fs.mono Γ1 Γ2 rs1 rs2 hΓ hs1 hs2)
-                                            (tpLe4_tStar (fb.mono Γ1 Γ2 rb1 rb2 hΓ hb1 hb2))
-                      · cases h2
-                    · cases h2
-              · cases h1
-            · cases h1 }
+        simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨rs1, hs1, rb1, hb1, _, _, rfl⟩
+        rcases h2 with ⟨rs2, hs2, rb2, hb2, _, _, rfl⟩
+        exact tpLe4_tConcat (fs.mono Γ1 Γ2 rs1 rs2 hΓ hs1 hs2)
+                            (tpLe4_tStar (fb.mono Γ1 Γ2 rb1 rb2 hΓ hb1 hb2)) }
   | _, _, .fixRec (recs := recs) binds idx =>
     let recFn := checkRecAux binds
     { run := fun Γ =>
@@ -1443,8 +1073,8 @@ def checkRecAux [TokenName Tok] : {fullCtx recs : List Type} →
     (binds : RecBinds arr Tok Payload fullCtx recs) → CheckedRecFn binds
   | _, [], .nil =>
     { run := fun _ => .ok ⟨.nil, .nil, .nil⟩
-      bounded := fun _ _ h => by simp only [Except.ok.injEq] at h; subst h; trivial
-      mono := fun _ _ _ _ _ h1 h2 => by simp only [Except.ok.injEq] at h1 h2; subst h1 h2; trivial }
+      bounded := fun _ _ h => by cases h; trivial
+      mono := fun _ _ _ _ _ h1 h2 => by cases h1; cases h2; trivial }
   | _, _ :: _, .cons g rest =>
     let fg := checkNodeAux g
     let fr := checkRecAux rest
@@ -1453,41 +1083,16 @@ def checkRecAux [TokenName Tok] : {fullCtx recs : List Type} →
         let rr ← fr.run Γ
         .ok ⟨.cons rg.ann.tp rr.tps, .cons rg.ann rr.ann, .cons rg.hAnn rr.hAnn⟩
       bounded := fun Γ res h => by
-        cases hg : fg.run Γ with
-        | error _ => simp [hg, bind, Except.bind] at h
-        | ok rg =>
-          simp only [hg, bind, Except.bind] at h
-          cases hr : fr.run Γ with
-          | error _ => simp [hr] at h
-          | ok rr =>
-            simp only [hr, Except.ok.injEq] at h; subst h
-            refine ⟨tpBoundedBy_mono (fun x hx => by
-                      simp only [tokensOfRecBinds, List.mem_append] at hx ⊢
-                      rcases hx with hx | hx; exact .inl hx; exact .inr (.inl hx))
-                      (fg.bounded Γ rg hg),
-                    ctxBoundedBy_mono (fun x hx => by
-                      simp only [tokensOfRecBinds, List.mem_append] at hx ⊢
-                      rcases hx with hx | hx; exact .inl hx; exact .inr (.inr hx))
-                      (fr.bounded Γ rr hr)⟩
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h
+        rcases h with ⟨rg, hg, rr, hr, rfl⟩
+        exact ⟨tpBoundedBy_mono (fun x hx => by simp only [tokensOfRecBinds, List.mem_append] at hx ⊢; grind) (fg.bounded Γ rg hg),
+               ctxBoundedBy_mono (fun x hx => by simp only [tokensOfRecBinds, List.mem_append] at hx ⊢; grind) (fr.bounded Γ rr hr)⟩
       mono := fun Γ1 Γ2 res1 res2 hΓ h1 h2 => by
-        cases hg1 : fg.run Γ1 with
-        | error _ => simp [hg1, bind, Except.bind] at h1
-        | ok rg1 =>
-          simp only [hg1, bind, Except.bind] at h1
-          cases hr1 : fr.run Γ1 with
-          | error _ => simp [hr1] at h1
-          | ok rr1 =>
-            simp only [hr1, Except.ok.injEq] at h1; subst h1
-            cases hg2 : fg.run Γ2 with
-            | error _ => simp [hg2, bind, Except.bind] at h2
-            | ok rg2 =>
-              simp only [hg2, bind, Except.bind] at h2
-              cases hr2 : fr.run Γ2 with
-              | error _ => simp [hr2] at h2
-              | ok rr2 =>
-                simp only [hr2, Except.ok.injEq] at h2; subst h2
-                exact ⟨fg.mono Γ1 Γ2 rg1 rg2 hΓ hg1 hg2,
-                       fr.mono Γ1 Γ2 rr1 rr2 hΓ hr1 hr2⟩ }
+        simp only [except_bind_eq_ok, Except.ok.injEq] at h1 h2
+        rcases h1 with ⟨rg1, hg1, rr1, hr1, rfl⟩
+        rcases h2 with ⟨rg2, hg2, rr2, hr2, rfl⟩
+        exact ⟨fg.mono Γ1 Γ2 rg1 rg2 hΓ hg1 hg2,
+               fr.mono Γ1 Γ2 rr1 rr2 hΓ hr1 hr2⟩ }
 end
 
 /--

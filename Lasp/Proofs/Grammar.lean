@@ -1,4 +1,5 @@
 import Lasp.Types
+import Lasp.Proofs.Types
 import Lasp.Grammar
 import Lasp.Typecheck
 import Lasp.DGNF
@@ -23,144 +24,8 @@ system (`asp`, Krishnaswami & Yallop PLDI 2019) and DGNF normalization:
 namespace Lasp
 
 -- ---------------------------------------------------------------------------
--- 1. TokSet Algebraic Laws
--- ---------------------------------------------------------------------------
-
-namespace TokSet
-variable {Tok : Type} [DecidableEq Tok]
-
-theorem mem_empty (t : Tok) : mem t ([] : TokSet Tok) = false := rfl
-
-theorem mem_insert (t x : Tok) (s : TokSet Tok) :
-    mem x (insert t s) = (x == t || mem x s) := by
-  unfold insert mem
-  split
-  · rename_i hCont
-    by_cases hx : x = t
-    · subst hx; simp [List.contains_iff_mem.mp hCont]
-    · simp [hx]
-  · by_cases hx : x = t
-    · subst hx; simp
-    · simp [hx]
-
-theorem mem_union (x : Tok) (s1 s2 : TokSet Tok) :
-    mem x (union s1 s2) = (mem x s1 || mem x s2) := by
-  induction s1 with
-  | nil => simp [union, mem]
-  | cons a as ih =>
-    change mem x (insert a (union as s2)) = (mem x (a :: as) || mem x s2)
-    rw [mem_insert, ih]
-    unfold mem
-    by_cases hx : x = a
-    · subst hx; simp
-    · simp [hx]
-
-theorem mem_inter (x : Tok) (s1 s2 : TokSet Tok) :
-    mem x (inter s1 s2) = (mem x s1 && mem x s2) := by
-  unfold inter mem
-  simp [List.mem_filter]
-
-theorem disjoint_iff (s1 s2 : TokSet Tok) :
-    disjoint s1 s2 = true ↔ ∀ t, ¬ (mem t s1 = true ∧ mem t s2 = true) := by
-  unfold disjoint isEmpty inter
-  cases hf : s1.filter (fun x => s2.contains x) with
-  | nil =>
-    simp only [List.isEmpty_nil, true_iff]
-    intro t ⟨h1, h2⟩
-    have hm1 : t ∈ s1 := List.contains_iff_mem.mp h1
-    have hIn : t ∈ s1.filter (fun x => s2.contains x) :=
-      List.mem_filter.mpr ⟨hm1, h2⟩
-    rw [hf] at hIn
-    cases hIn
-  | cons t ts =>
-    simp only [List.isEmpty_cons, Bool.false_eq_true, false_iff]
-    intro hAll
-    have hIn : t ∈ s1.filter (fun x => s2.contains x) := by rw [hf]; exact List.Mem.head _
-    rcases List.mem_filter.mp hIn with ⟨hm1, hm2⟩
-    exact hAll t ⟨List.contains_iff_mem.mpr hm1, hm2⟩
-
-theorem setEq_mem (s1 s2 : TokSet Tok) (h : setEq s1 s2 = true) (t : Tok) :
-    mem t s1 = mem t s2 := by
-  unfold setEq at h
-  simp only [Bool.and_eq_true, List.all_eq_true] at h
-  rcases h with ⟨h12, h21⟩
-  cases hm1 : mem t s1 with
-  | true =>
-    have hIn : t ∈ s1 := List.contains_iff_mem.mp hm1
-    exact (h12 t hIn).symm
-  | false =>
-    cases hm2 : mem t s2 with
-    | false => rfl
-    | true =>
-      have hIn : t ∈ s2 := List.contains_iff_mem.mp hm2
-      have hc : mem t s1 = true := h21 t hIn
-      rw [hm1] at hc
-      contradiction
-
-end TokSet
-
--- ---------------------------------------------------------------------------
--- 2. Algebraic Grammar Type Laws (`apart`, `separable`)
--- ---------------------------------------------------------------------------
-
-namespace Tp
-variable {Tok : Type} [DecidableEq Tok]
-
-theorem apart_disjoint_first {t1 t2 : Tp Tok} (h : apart t1 t2 = true) (t : Tok) :
-    ¬ (TokSet.mem t t1.first = true ∧ TokSet.mem t t2.first = true) := by
-  unfold apart at h
-  simp only [Bool.and_eq_true] at h
-  exact (TokSet.disjoint_iff t1.first t2.first).mp h.1 t
-
-theorem apart_not_both_nullable {t1 t2 : Tp Tok} (h : apart t1 t2 = true) :
-    ¬ (t1.nullable = true ∧ t2.nullable = true) := by
-  unfold apart at h
-  simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff] at h
-  rintro ⟨h1, h2⟩
-  rcases h.2 with hf | hf
-  · rw [h1] at hf; contradiction
-  · rw [h2] at hf; contradiction
-
-theorem separable_not_left_nullable {t1 t2 : Tp Tok} (h : separable t1 t2 = true) :
-    t1.nullable = false := by
-  unfold separable at h
-  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-  exact h.2
-
-theorem separable_disjoint_flast_first {t1 t2 : Tp Tok} (h : separable t1 t2 = true) (t : Tok) :
-    ¬ (TokSet.mem t t1.flast = true ∧ TokSet.mem t t2.first = true) := by
-  unfold separable at h
-  simp only [Bool.and_eq_true] at h
-  exact (TokSet.disjoint_iff t1.flast t2.first).mp h.1 t
-
-theorem isEmptyType_sound {t : Tp Tok} (h : isEmptyType t = true) :
-    t.nullable = false ∧ ∀ c, TokSet.mem c t.first = false := by
-  unfold isEmptyType at h
-  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-  refine ⟨h.1.1, fun c => ?_⟩
-  cases hF : t.first with
-  | nil => rfl
-  | cons a as =>
-    have hE := h.1.2
-    rw [hF] at hE
-    simp [TokSet.isEmpty, List.isEmpty] at hE
-
-theorem tpEq_null {t1 t2 : Tp Tok} (h : tpEq t1 t2 = true) :
-    t1.nullable = t2.nullable := by
-  unfold tpEq at h
-  simp only [Bool.and_eq_true, beq_iff_eq] at h
-  exact h.1.1.1
-
-theorem tpEq_first {t1 t2 : Tp Tok} (h : tpEq t1 t2 = true) (c : Tok) :
-    TokSet.mem c t1.first = TokSet.mem c t2.first := by
-  unfold tpEq at h
-  simp only [Bool.and_eq_true] at h
-  exact TokSet.setEq_mem t1.first t2.first h.1.1.2 c
-
-end Tp
-
--- ---------------------------------------------------------------------------
--- 3. Denotational Language Semantics & Algebraic Type Soundness (PLDI '19)
+-- 1. Denotational Language Semantics & Algebraic Type Soundness (PLDI '19)
+--    (`TokSet` and `Tp` algebraic laws live in `Lasp.Proofs.Types`)
 -- ---------------------------------------------------------------------------
 
 section GrammarSemantics
@@ -196,20 +61,6 @@ theorem lookup_buildLangEnv {recs : List Type}
     HList.lookup (f := fun _ => TokLang Tok) i (buildLangEnv eval f) = eval (f i)
   | _ :: _, _, .here, _ => rfl
   | _ :: _, _, .there i', f => lookup_buildLangEnv eval i' (fun j => f (.there j))
-
-theorem lookup_hlist_append_left {f : Type → Type u} {xs ys : List Type} {α : Type}
-    (i : Idx xs α) (a : HList f xs) (b : HList f ys) :
-    HList.lookup (Idx.extendSuffix i) (HList.append a b) = HList.lookup i a := by
-  induction i with
-  | here => cases a; rfl
-  | there i' ih => cases a; exact ih _
-
-theorem lookup_hlist_append_right {f : Type → Type u} {xs ys : List Type} {α : Type}
-    (i : Idx ys α) (a : HList f xs) (b : HList f ys) :
-    HList.lookup (Idx.weakenPrefix xs i) (HList.append a b) = HList.lookup i b := by
-  induction a with
-  | nil => rfl
-  | cons _ _ ih => exact ih
 
 /-- Pointwise inclusion on `LangEnv`. -/
 def EnvLe {ctx : List Type} (ρ1 ρ2 : LangEnv Tok ctx) : Prop :=

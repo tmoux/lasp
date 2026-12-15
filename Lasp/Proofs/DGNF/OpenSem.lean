@@ -16,41 +16,10 @@ oracles (`Oracle`) and predicate maps (`NTPred`), together with:
 namespace Lasp
 
 -- ---------------------------------------------------------------------------
--- 1. `Idx`, `HList`, and `ShiftRen` helpers
+-- 1. `hupdate` and `ShiftRen` helpers (core `Idx`/`HList`/`SigMap` live in `Lasp.Ctx`)
 -- ---------------------------------------------------------------------------
 
 section IdxHListHelpers
-
-@[simp] theorem lookup_here {f : Type → Type u} {α : Type} {sig : List Type}
-    (x : f α) (xs : HList f sig) :
-    HList.lookup .here (HList.cons x xs) = x := rfl
-
-@[simp] theorem lookup_there {f : Type → Type u} {α β : Type} {sig : List Type}
-    (i : Idx sig β) (x : f α) (xs : HList f sig) :
-    HList.lookup (.there i) (HList.cons x xs) = HList.lookup i xs := rfl
-
-theorem lookup_hlist_map {f : Type → Type u} {h : Type → Type v}
-    (g : {α : Type} → f α → h α) :
-    {sig : List Type} → {α : Type} → (i : Idx sig α) → (xs : HList f sig) →
-    HList.lookup i (HList.map g xs) = g (HList.lookup i xs)
-  | _ :: _, _, .here, .cons _ _ => rfl
-  | _ :: _, _, .there i, .cons _ xs => lookup_hlist_map g i xs
-
-theorem idx_toNat_eq :
-    {sig : List Type} → {α β : Type} → (i : Idx sig α) → (j : Idx sig β) →
-    i.toNat = j.toNat → ∃ h : α = β, h ▸ i = j
-  | _ :: _, _, _, .here, .here, _ => ⟨rfl, rfl⟩
-  | _ :: _, _, _, .here, .there _, h => by simp [Idx.toNat] at h
-  | _ :: _, _, _, .there _, .here, h => by simp [Idx.toNat] at h
-  | _ :: _, _, _, .there i, .there j, h => by
-    simp only [Idx.toNat, Nat.add_right_cancel_iff] at h
-    rcases idx_toNat_eq i j h with ⟨rfl, rfl⟩
-    exact ⟨rfl, rfl⟩
-
-theorem idx_toNat_inj {sig : List Type} {α : Type} {i j : Idx sig α}
-    (h : i.toNat = j.toNat) : i = j := by
-  rcases idx_toNat_eq i j h with ⟨_, hEq⟩
-  exact hEq
 
 theorem lookup_hupdate_same {f : Type → Type u} :
     {sig : List Type} → {α : Type} → (i : Idx sig α) → (v : f α) → (xs : HList f sig) →
@@ -90,116 +59,40 @@ theorem shiftRen_inj {k : Nat} {r : Ren s1 s2} (hr : ShiftRen k r)
   rw [hr i, hr j] at h
   omega
 
-def idxSplit : {xs ys : List Type} → {α : Type} → Idx (xs ++ ys) α → Idx xs α ⊕ Idx ys α
-  | [], _, _, i => .inr i
-  | _ :: _, _, _, .here => .inl .here
-  | _ :: _, _, _, .there i =>
-    match idxSplit i with
-    | .inl j => .inl (.there j)
-    | .inr j => .inr j
-
-theorem lookup_append_inl {g : Type → Type u} :
-    {xs ys : List Type} → {α : Type} → (x : Idx (xs ++ ys) α) → {i : Idx xs α} →
-    idxSplit x = .inl i → (hs1 : HList g xs) → (hs2 : HList g ys) →
-    HList.lookup x (HList.append hs1 hs2) = HList.lookup i hs1
-  | [], _, _, _, _, h, _, _ => by cases h
-  | _ :: _, _, _, .here, _, h, .cons _ _, _ => by cases h; rfl
-  | _ :: _, _, _, .there x, _, h, .cons _ hs1, hs2 => by
-    simp only [idxSplit] at h
-    cases hS : idxSplit x with
-    | inl j =>
-      rw [hS] at h; cases h
-      exact lookup_append_inl x hS hs1 hs2
-    | inr _ => rw [hS] at h; cases h
-
-theorem lookup_append_inr {g : Type → Type u} :
-    {xs ys : List Type} → {α : Type} → (x : Idx (xs ++ ys) α) → {j : Idx ys α} →
-    idxSplit x = .inr j → (hs1 : HList g xs) → (hs2 : HList g ys) →
-    HList.lookup x (HList.append hs1 hs2) = HList.lookup j hs2
-  | [], _, _, _, _, h, .nil, _ => by cases h; rfl
-  | _ :: _, _, _, .here, _, h, .cons _ _, _ => by cases h
-  | _ :: _, _, _, .there x, _, h, .cons _ hs1, hs2 => by
-    simp only [idxSplit] at h
-    cases hS : idxSplit x with
-    | inl _ => rw [hS] at h; cases h
-    | inr k =>
-      rw [hS] at h; cases h
-      exact lookup_append_inr x hS hs1 hs2
-
 end IdxHListHelpers
 
 -- ---------------------------------------------------------------------------
--- 2. `Oracle` and `NTPred` structures
+-- 2. `Oracle` and `NTPred` (thin aliases over generic `SigMap`)
 -- ---------------------------------------------------------------------------
 
 /-- Hypothetical token languages assigned to active placeholder NTs. -/
-structure Oracle (Tok : Type) (ntSig : List Type) where
-  get : ∀ {r : Type}, Idx ntSig r → Option (TokLang Tok)
+abbrev Oracle (Tok : Type) (ntSig : List Type) := SigMap ntSig (Option (TokLang Tok))
 
-@[ext]
-theorem Oracle.ext {Tok : Type} {ntSig : List Type} {Φ1 Φ2 : Oracle Tok ntSig}
-    (h : ∀ {r : Type} (i : Idx ntSig r), Φ1.get i = Φ2.get i) : Φ1 = Φ2 := by
-  cases Φ1; cases Φ2; congr; funext r i; exact h i
+abbrev Oracle.empty (Tok : Type) (ntSig : List Type) : Oracle Tok ntSig :=
+  SigMap.const none
 
-def Oracle.empty (Tok : Type) (ntSig : List Type) : Oracle Tok ntSig :=
-  ⟨fun _ => none⟩
-
-def Oracle.weaken {Tok α : Type} {ntSig : List Type} (Φ : Oracle Tok ntSig) :
+abbrev Oracle.weaken {Tok α : Type} {ntSig : List Type} (Φ : Oracle Tok ntSig) :
     Oracle Tok (α :: ntSig) :=
-  ⟨fun | .here => none | .there i => Φ.get i⟩
+  SigMap.cons none Φ
 
-def Oracle.pullback {Tok : Type} {sig1 sig2 : List Type}
+abbrev Oracle.pullback {Tok : Type} {sig1 sig2 : List Type}
     (ren : Ren sig1 sig2) (Φ : Oracle Tok sig2) : Oracle Tok sig1 :=
-  ⟨fun i => Φ.get (ren i)⟩
-
-@[simp] theorem Oracle.empty_get {Tok : Type} {ntSig : List Type} {r : Type} (i : Idx ntSig r) :
-    (Oracle.empty Tok ntSig).get i = none := rfl
-
-@[simp] theorem Oracle.weaken_here {Tok α : Type} {ntSig : List Type} (Φ : Oracle Tok ntSig) :
-    (Φ.weaken (α := α)).get .here = none := rfl
-
-@[simp] theorem Oracle.weaken_there {Tok α r : Type} {ntSig : List Type}
-    (Φ : Oracle Tok ntSig) (i : Idx ntSig r) :
-    (Φ.weaken (α := α)).get (.there i) = Φ.get i := rfl
-
-@[simp] theorem Oracle.pullback_get {Tok : Type} {sig1 sig2 : List Type}
-    (ren : Ren sig1 sig2) (Φ : Oracle Tok sig2) {r : Type} (i : Idx sig1 r) :
-    (Φ.pullback ren).get i = Φ.get (ren i) := rfl
+  SigMap.pullback ren Φ
 
 theorem Oracle.eq_weaken {Tok α : Type} {ntSig : List Type}
     (Φ' : Oracle Tok (α :: ntSig)) (hHere : Φ'.get .here = none) :
-    Φ' = (Φ'.pullback Ren.weaken).weaken := by
-  apply Oracle.ext
-  intro r i
-  cases i with
-  | here => exact hHere
-  | there _ => rfl
+    Φ' = (Φ'.pullback Ren.weaken).weaken :=
+  SigMap.eq_cons Φ' hHere
 
 /-- Boolean predicate on NT indices of a given signature. -/
-structure NTPred (ntSig : List Type) where
-  get : ∀ {r : Type}, Idx ntSig r → Bool
+abbrev NTPred (ntSig : List Type) := SigMap ntSig Bool
 
-@[ext]
-theorem NTPred.ext {ntSig : List Type} {p1 p2 : NTPred ntSig}
-    (h : ∀ {r : Type} (i : Idx ntSig r), p1.get i = p2.get i) : p1 = p2 := by
-  cases p1; cases p2; congr; funext r i; exact h i
+abbrev NTPred.empty (ntSig : List Type) : NTPred ntSig :=
+  SigMap.const false
 
-def NTPred.empty (ntSig : List Type) : NTPred ntSig :=
-  ⟨fun _ => false⟩
-
-def NTPred.weaken {α : Type} {ntSig : List Type} (p : NTPred ntSig) (v : Bool := false) :
+abbrev NTPred.weaken {α : Type} {ntSig : List Type} (p : NTPred ntSig) (v : Bool := false) :
     NTPred (α :: ntSig) :=
-  ⟨fun | .here => v | .there i => p.get i⟩
-
-@[simp] theorem NTPred.empty_get {ntSig : List Type} {r : Type} (i : Idx ntSig r) :
-    (NTPred.empty ntSig).get i = false := rfl
-
-@[simp] theorem NTPred.weaken_here {α : Type} {ntSig : List Type} (p : NTPred ntSig) (v : Bool) :
-    (p.weaken (α := α) v).get .here = v := rfl
-
-@[simp] theorem NTPred.weaken_there {α r : Type} {ntSig : List Type}
-    (p : NTPred ntSig) (v : Bool) (i : Idx ntSig r) :
-    (p.weaken (α := α) v).get (.there i) = p.get i := rfl
+  SigMap.cons v p
 
 -- ---------------------------------------------------------------------------
 -- 3. Step-indexed open-state semantics & `matchesOpen_ind`

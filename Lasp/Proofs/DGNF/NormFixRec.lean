@@ -329,7 +329,7 @@ theorem norm_fixRec_sound
         have hPullbackOv : ∀ (Ls : ∀ {β}, Idx recs β → TokLang Tok),
             ((oracleOverride Φ' alphas Ls).pullback sB.ren).pullback sP.ren =
             Φ'.pullback (Ren.comp sB.ren sP.ren) := by
-          intro Ls; apply Oracle.ext; intro r nid
+          intro Ls; apply SigMap.ext; intro r nid
           exact oracleOverride_other Φ' alphas Ls (sB.ren (sP.ren nid)) (hOldNotAlpha nid)
         have hRecEnvSem : ∀ (Ls : ∀ {β}, Idx recs β → TokLang Tok) (ρ : LangEnv Tok ctx),
             EnvSemInv st (Φ'.pullback (Ren.comp sB.ren sP.ren)) ρ env →
@@ -341,7 +341,7 @@ theorem norm_fixRec_sound
             rw [lookup_append_inl x hSp (DGNFNorm.toFixEnv sP.val) _,
                 lookup_append_inl x hSp (buildLangEnv Ls Ren.id) ρ,
                 lookup_toFixEnv, lookup_buildLangEnv]
-            dsimp only [Oracle.pullback]
+            simp only [Oracle.pullback, SigMap.pullback_get]
             rw [← hLookupAlpha i]
             exact oracleOverride_alpha Φ' alphas Ls hDist i
           | inr j =>
@@ -351,7 +351,7 @@ theorem norm_fixRec_sound
             cases hLk : HList.lookup j env with
             | envFix alpha =>
               rw [hLk] at hJ
-              dsimp only [EnvBind.rename, Oracle.pullback]
+              simp only [EnvBind.rename, Oracle.pullback, SigMap.pullback_get]
               rw [oracleOverride_other Φ' alphas Ls _ (hOldNotAlpha alpha)]
               exact hJ
             | envLet nid =>

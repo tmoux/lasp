@@ -103,9 +103,6 @@ def tDisj (t1 t2 : Tp Tok) : Tp Tok :=
     flast    := TokSet.union t1.flast t2.flast
     guarded  := t1.guarded && t2.guarded }
 
-private def ifb (b : Bool) (s : TokSet Tok) : TokSet Tok :=
-  if b then s else []
-
 /-- Concatenation type (assumes `separable t1 t2`).
     Preserves `t1.guarded` even when either side is empty so unguarded
     left-recursive expressions like `fix (fun p => p *> bot)` cannot bypass checks. -/
@@ -114,8 +111,8 @@ def tConcat (t1 t2 : Tp Tok) : Tp Tok :=
     { tBot with guarded := t1.guarded }
   else
     { nullable := t1.nullable && t2.nullable
-      first    := TokSet.union t1.first (ifb t1.nullable t2.first)
-      flast    := TokSet.union t2.flast (ifb t2.nullable (TokSet.union t2.first t1.flast))
+      first    := TokSet.union t1.first (if t1.nullable then t2.first else [])
+      flast    := TokSet.union t2.flast (if t2.nullable then TokSet.union t2.first t1.flast else [])
       guarded  := t1.guarded }
 
 /-- Kleene star / `FoldL` type (assumes `separable t (tStar t)`). -/

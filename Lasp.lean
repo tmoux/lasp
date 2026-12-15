@@ -14,6 +14,7 @@ import Lasp.Fusion
 import Lasp.Runtime
 import Lasp.Codegen
 import Lasp.Proofs.ByteSet
+import Lasp.Proofs.Types
 import Lasp.Proofs.Regex
 import Lasp.Proofs.Lexer
 import Lasp.Proofs.Grammar
