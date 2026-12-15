@@ -14,7 +14,7 @@ How does Lean 4's metaprogramming compare to the staging systems used by *flap* 
 
 | Aspect | MetaOCaml (*flap*) | Haskell TH (*hasp*) | Lean 4 (`lasp`) |
 |---|---|---|---|
-| Staging mechanism | Typed multi-stage quotation `.< e >.` / `.~e` | Typed Template Haskell `[|| e ||]` / `$$e` | Term elaborators (`act%`, `const%`) + Command elaborator (`compile_parser`) |
+| Staging mechanism | Typed multi-stage quotation `.< e >.` / `.~e` | Typed Template Haskell `[\|\| e \|\|]` / `$$e` | Term elaborators (`act%`, `const%`) + Command elaborator (`compile_parser`) |
 | Static guarantees on generator | Generator itself is typed (`'a code`) | Generator produces `Code Q a` | Generated Lean code is re-parsed and **re-typechecked by Lean's kernel** |
 | Compile-time evaluation | Stage 0 runs natively | GHC runs TH splices in bytecode/interpreter | `evalExpr` executes compiled `buildPlan` during command elaboration |
 | Dependent-type invariants | External to staging | GADTs + `unsafeCoerce` in tables | Zero `unsafeCoerce` in IR; intrinsic `AnnChecked` & `hNonNull` proofs |
