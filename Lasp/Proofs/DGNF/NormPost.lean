@@ -3,29 +3,15 @@ import Lasp.Proofs.DGNF.OpenSem
 /-!
 # Lasp.Proofs.DGNF.NormPost
 
-Shared postcondition structures (`NormPostData`, `NormPost`, `NormRecPostData`,
-`NormRecPost`) and lifting lemmas (`envSynInv_lift`, `envSemInv_lift`,
-`oracleValid_pullback`, `isEmptyType_no_match`) for standalone per-constructor
-DGNF normalization proofs.
+Shared semantic postcondition structures (`NormPostData`, `NormPost`, `NormRecPostData`,
+`NormRecPost`), lifting lemmas, and monotonic state-extension combinators (`StateExt`)
+for standalone per-constructor DGNF normalization soundness proofs.
 -/
 
 namespace Lasp
 
 section NormPostSection
 variable {arr : Type → Type → Type} {Tok : Type} [DecidableEq Tok] {Payload : Tok → Type}
-
-theorem ctxTpEq_lookup_null :
-    {recs : List Type} → {tps tps' : CtxTp Tok recs} →
-    ctxTpEq tps tps' = true →
-    {α : Type} → (i : Idx recs α) →
-    (CtxTp.lookup i (unmarkGuarded tps)).nullable = (CtxTp.lookup i tps').nullable
-  | _ :: _, .cons t1 _, .cons t2 _, hEq, _, .here => by
-    simp only [ctxTpEq, Bool.and_eq_true] at hEq
-    change t1.nullable = t2.nullable
-    exact Tp.tpEq_null hEq.1
-  | _ :: _, .cons _ _, .cons _ _, hEq, _, .there i' => by
-    simp only [ctxTpEq, Bool.and_eq_true] at hEq
-    exact ctxTpEq_lookup_null hEq.2 i'
 
 theorem langSatisfies_of_sub {L1 L2 : TokLang Tok} {tp : Tp Tok}
     (hSub : ∀ w, L1 w → L2 w) (hSat : LangSatisfies L2 tp) : LangSatisfies L1 tp :=
@@ -63,58 +49,43 @@ theorem unmarkGuarded_lookup_guarded :
   | _ :: _, .cons _ _, _, .here => rfl
   | _ :: _, .cons _ ts, _, .there i' => unmarkGuarded_lookup_guarded ts i'
 
-/-- Full syntactic + semantic postcondition for normalizing a single `AnnGrammar`. -/
+/-- Semantic postcondition for normalizing a single `AnnGrammar`. -/
 structure NormPostData [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
     {ctx : List Type} (Γ : CtxTp Tok ctx) (env : NormEnv st.ntSig ctx)
-    {α : Type} (g : Grammar arr Tok Payload ctx α) (tp : Tp Tok)
+    {α : Type} (g : Grammar arr Tok Payload ctx α)
     (res : NormStep arr Tok Payload st.ntSig (fun sig => Idx sig α))
-    (k : Nat) (ph' nl' : NTPred res.st.ntSig) : Prop where
-  hShift          : ShiftRen k res.ren
-  hSt'            : StateInv res.st ph' nl'
-  phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
-  nullPres        : ∀ {r} (nid : Idx st.ntSig r), nl'.get (res.ren nid) = nl.get nid
-  phFresh         : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, nid = res.ren old
-  ntNullPres      : ∀ {r} (nid : Idx st.ntSig r) (b : Bool), NTNullBound st nl nid b → NTNullBound res.st nl' (res.ren nid) b
-  ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
-    (HList.lookup nid st.nts).vars = [] → (HList.lookup (res.ren nid) res.st.nts).vars = []
-  valNotPh        : ph'.get res.val = false
-  valNullBound    : NTNullBound res.st nl' res.val tp.nullable
-  valGuarded      : tp.guarded = true → (HList.lookup res.val res.st.nts).vars = []
-  sem             : ∀ (Φ' : Oracle Tok res.st.ntSig), OracleValid ph' Φ' →
+    (k : Nat) (ph' : NTPred res.st.ntSig) : Prop where
+  hShift   : ShiftRen k res.ren
+  hSt'     : StateInv res.st ph'
+  phPres   : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
+  valNotPh : ph'.get res.val = false
+  sem      : ∀ (Φ' : Oracle Tok res.st.ntSig), OracleValid ph' Φ' →
     (∀ {r} (nid : Idx st.ntSig r) w,
       MatchesOpen_NT res.st Φ' (res.ren nid) w ↔ MatchesOpen_NT st (Φ'.pullback res.ren) nid w) ∧
     (∀ (ρ : LangEnv Tok ctx), EnvSatisfies ρ Γ → EnvSemInv st (Φ'.pullback res.ren) ρ env →
       ∀ w, MatchesOpen_NT res.st Φ' res.val w ↔ MatchesG ρ g w)
 
 def NormPost [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
     {ctx : List Type} (Γ : CtxTp Tok ctx) (env : NormEnv st.ntSig ctx)
-    {α : Type} (g : Grammar arr Tok Payload ctx α) (tp : Tp Tok)
+    {α : Type} (g : Grammar arr Tok Payload ctx α)
     (res : NormStep arr Tok Payload st.ntSig (fun sig => Idx sig α)) : Prop :=
-  ∃ (k : Nat) (ph' nl' : NTPred res.st.ntSig),
-    NormPostData st ph nl Γ env g tp res k ph' nl'
+  ∃ (k : Nat) (ph' : NTPred res.st.ntSig),
+    NormPostData st ph Γ env g res k ph'
 
-/-- Full syntactic + semantic postcondition for normalizing `AnnRecBinds`. -/
+/-- Semantic postcondition for normalizing `AnnRecBinds`. -/
 structure NormRecPostData [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
     {fullCtx : List Type} (Γ : CtxTp Tok fullCtx) (env : NormEnv st.ntSig fullCtx)
-    {recs : List Type} (binds : RecBinds arr Tok Payload fullCtx recs) (tps : CtxTp Tok recs)
+    {recs : List Type} (binds : RecBinds arr Tok Payload fullCtx recs)
     (res : NormStep arr Tok Payload st.ntSig (fun sig => HList (Idx sig) recs))
-    (k : Nat) (ph' nl' : NTPred res.st.ntSig) : Prop where
-  hShift          : ShiftRen k res.ren
-  hSt'            : StateInv res.st ph' nl'
-  phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
-  nullPres        : ∀ {r} (nid : Idx st.ntSig r), nl'.get (res.ren nid) = nl.get nid
-  phFresh         : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, nid = res.ren old
-  ntNullPres      : ∀ {r} (nid : Idx st.ntSig r) (b : Bool), NTNullBound st nl nid b → NTNullBound res.st nl' (res.ren nid) b
-  ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
-    (HList.lookup nid st.nts).vars = [] → (HList.lookup (res.ren nid) res.st.nts).vars = []
-  valNotPh        : ∀ {α} (i : Idx recs α), ph'.get (HList.lookup i res.val) = false
-  valNullBound    : ∀ {α} (i : Idx recs α), NTNullBound res.st nl' (HList.lookup i res.val) (CtxTp.lookup i tps).nullable
-  valGuarded      : ∀ {α} (i : Idx recs α), (CtxTp.lookup i tps).guarded = true →
-    (HList.lookup (HList.lookup i res.val) res.st.nts).vars = []
-  sem             : ∀ (Φ' : Oracle Tok res.st.ntSig), OracleValid ph' Φ' →
+    (k : Nat) (ph' : NTPred res.st.ntSig) : Prop where
+  hShift   : ShiftRen k res.ren
+  hSt'     : StateInv res.st ph'
+  phPres   : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
+  valNotPh : ∀ {α} (i : Idx recs α), ph'.get (HList.lookup i res.val) = false
+  sem      : ∀ (Φ' : Oracle Tok res.st.ntSig), OracleValid ph' Φ' →
     (∀ {r} (nid : Idx st.ntSig r) w,
       MatchesOpen_NT res.st Φ' (res.ren nid) w ↔ MatchesOpen_NT st (Φ'.pullback res.ren) nid w) ∧
     (∀ (ρ : LangEnv Tok fullCtx), EnvSatisfies ρ Γ → EnvSemInv st (Φ'.pullback res.ren) ρ env →
@@ -122,33 +93,32 @@ structure NormRecPostData [Action arr]
         MatchesOpen_NT res.st Φ' (HList.lookup i res.val) w ↔ MatchesG ρ (lookupRecBind i binds) w)
 
 def NormRecPost [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
     {fullCtx : List Type} (Γ : CtxTp Tok fullCtx) (env : NormEnv st.ntSig fullCtx)
-    {recs : List Type} (binds : RecBinds arr Tok Payload fullCtx recs) (tps : CtxTp Tok recs)
+    {recs : List Type} (binds : RecBinds arr Tok Payload fullCtx recs)
     (res : NormStep arr Tok Payload st.ntSig (fun sig => HList (Idx sig) recs)) : Prop :=
-  ∃ (k : Nat) (ph' nl' : NTPred res.st.ntSig),
-    NormRecPostData st ph nl Γ env binds tps res k ph' nl'
+  ∃ (k : Nat) (ph' : NTPred res.st.ntSig),
+    NormRecPostData st ph Γ env binds res k ph'
 
 theorem envSynInv_lift [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ctx : List Type} {Γ : CtxTp Tok ctx} {env : NormEnv st.ntSig ctx}
-    {α : Type} {g : Grammar arr Tok Payload ctx α} {tp : Tp Tok}
+    {α : Type} {g : Grammar arr Tok Payload ctx α}
     {res : NormStep arr Tok Payload st.ntSig (fun sig => Idx sig α)}
-    {k : Nat} {ph' nl' : NTPred res.st.ntSig}
-    (hEnv : EnvSynInv st ph nl Γ env)
-    (hPost : NormPostData st ph nl Γ env g tp res k ph' nl') :
-    EnvSynInv res.st ph' nl' Γ (HList.map (EnvBind.rename res.ren) env) := by
+    {k : Nat} {ph' : NTPred res.st.ntSig}
+    (hEnv : EnvSynInv st ph Γ env)
+    (hPost : NormPostData st ph Γ env g res k ph') :
+    EnvSynInv res.st ph' Γ (HList.map (EnvBind.rename res.ren) env) := by
   intro β idx
   rw [lookup_hlist_map]
   have hI := hEnv idx
   cases hLk : HList.lookup idx env with
   | envFix alpha =>
     rw [hLk] at hI
-    exact ⟨(hPost.phPres alpha).trans hI.1, (hPost.nullPres alpha).trans hI.2.1, hI.2.2⟩
+    exact (hPost.phPres alpha).trans hI
   | envLet nid =>
     rw [hLk] at hI
-    exact ⟨(hPost.phPres nid).trans hI.1, hPost.ntNullPres nid _ hI.2.1,
-           fun hG => hPost.ntVarsEmptyPres nid (hI.2.2 hG)⟩
+    exact (hPost.phPres nid).trans hI
 
 omit [DecidableEq Tok] in
 theorem envSemInv_lift [Action arr]
@@ -196,161 +166,104 @@ theorem matchesOpen_NT_notPh_iff [Action arr]
     rintro ⟨L, hO, _⟩; rw [hV nid hNotPh] at hO; cases hO
   simp [hNoO]
 
-omit [DecidableEq Tok] in
-theorem ntNullBound_false_eps [Action arr]
-    {st : OpenState arr Tok Payload} {nl : NTPred st.ntSig} {r : Type} {nid : Idx st.ntSig r}
-    (hB : NTNullBound st nl nid false) : (HList.lookup nid st.nts).eps.isSome = false := by
-  cases h : (HList.lookup nid st.nts).eps.isSome with
+/-- Derive `d.eps.isSome = false` semantically whenever `nid` matches a non-nullable grammar. -/
+theorem nt_eps_false_of_nonNull [Action arr]
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig} {Φ : Oracle Tok st.ntSig}
+    (hV : OracleValid ph Φ) {r : Type} (nid : Idx st.ntSig r) (hNotPh : ph.get nid = false)
+    {ctx : List Type} {Γ : CtxTp Tok ctx} {ρ : LangEnv Tok ctx}
+    {g : Grammar arr Tok Payload ctx r} {tp : Tp Tok}
+    (hSat : EnvSatisfies ρ Γ) (hTy : HasType Γ g tp) (hNonNull : tp.nullable = false)
+    (hIff : MatchesOpen_NT st Φ nid [] ↔ MatchesG ρ g []) :
+    (HList.lookup nid st.nts).eps.isSome = false := by
+  cases hE : (HList.lookup nid st.nts).eps.isSome with
   | false => rfl
-  | true => cases hB.1 h
+  | true =>
+    have hM : MatchesOpen_NT st Φ nid [] :=
+      (matchesOpen_NT_notPh_iff hV nid hNotPh []).mpr (.inl ⟨hE, rfl⟩)
+    have hN := (hasType_sound hSat hTy).1 (hIff.mp hM)
+    rw [hNonNull] at hN; cases hN
 
-omit [DecidableEq Tok] in
-theorem ntNullBound_false_vars [Action arr]
-    {st : OpenState arr Tok Payload} {nl : NTPred st.ntSig} {r : Type} {nid : Idx st.ntSig r}
-    (hB : NTNullBound st nl nid false) :
-    ∀ vp ∈ (HList.lookup nid st.nts).vars, nl.get vp.varId = false := by
-  intro vp hM
-  cases hN : nl.get vp.varId with
-  | false => rfl
-  | true => cases (hB.2 vp hM hN).1
-
-/-- Monotonic state-extension invariant from `(st, ph, nl)` to `(st', ph', nl')` along `ren`.
-    Composes sequentially across normalization subcalls (`refl`, `comp`, `freshLoop`,
-    `NormPostData.toStateExt`) and builds `NormPost` for a trailing `freshNT` in one step. -/
+/-- Monotonic state-extension invariant from `(st, ph)` to `(st', ph')` along `ren`. -/
 structure StateExt [Action arr]
-    (st st' : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
-    (ph' nl' : NTPred st'.ntSig) (k : Nat) (ren : Ren st.ntSig st'.ntSig) : Prop where
-  hShift          : ShiftRen k ren
-  hSt'            : StateInv st' ph' nl'
-  phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (ren nid) = ph.get nid
-  nullPres        : ∀ {r} (nid : Idx st.ntSig r), nl'.get (ren nid) = nl.get nid
-  phFresh         : ∀ {r} (nid : Idx st'.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, nid = ren old
-  ntNullPres      : ∀ {r} (nid : Idx st.ntSig r) (b : Bool), NTNullBound st nl nid b → NTNullBound st' nl' (ren nid) b
-  ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
-    (HList.lookup nid st.nts).vars = [] → (HList.lookup (ren nid) st'.nts).vars = []
-  ntSemPres       : ∀ (Φ' : Oracle Tok st'.ntSig), OracleValid ph' Φ' →
+    (st st' : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
+    (ph' : NTPred st'.ntSig) (k : Nat) (ren : Ren st.ntSig st'.ntSig) : Prop where
+  hShift    : ShiftRen k ren
+  hSt'      : StateInv st' ph'
+  phPres    : ∀ {r} (nid : Idx st.ntSig r), ph'.get (ren nid) = ph.get nid
+  ntSemPres : ∀ (Φ' : Oracle Tok st'.ntSig), OracleValid ph' Φ' →
     ∀ {r} (nid : Idx st.ntSig r) w,
       MatchesOpen_NT st' Φ' (ren nid) w ↔ MatchesOpen_NT st (Φ'.pullback ren) nid w
 
 omit [DecidableEq Tok] in
 theorem StateExt.refl [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
-    (hSt : StateInv st ph nl) : StateExt st st ph nl ph nl 0 Ren.id :=
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
+    (hSt : StateInv st ph) : StateExt st st ph ph 0 Ren.id :=
   { hShift := shiftRen_id
     hSt' := hSt
     phPres := fun _ => rfl
-    nullPres := fun _ => rfl
-    phFresh := fun nid _ => ⟨nid, rfl⟩
-    ntNullPres := fun _ _ hB => hB
-    ntVarsEmptyPres := fun _ hE => hE
     ntSemPres := fun _ _ {_} _ _ => Iff.rfl }
 
 omit [DecidableEq Tok] in
 theorem StateExt.comp [Action arr]
     {st st1 st2 : OpenState arr Tok Payload}
-    {ph nl : NTPred st.ntSig} {ph1 nl1 : NTPred st1.ntSig} {ph2 nl2 : NTPred st2.ntSig}
+    {ph : NTPred st.ntSig} {ph1 : NTPred st1.ntSig} {ph2 : NTPred st2.ntSig}
     {k1 k2 : Nat} {ren1 : Ren st.ntSig st1.ntSig} {ren2 : Ren st1.ntSig st2.ntSig}
-    (e1 : StateExt st st1 ph nl ph1 nl1 k1 ren1)
-    (e2 : StateExt st1 st2 ph1 nl1 ph2 nl2 k2 ren2) :
-    StateExt st st2 ph nl ph2 nl2 (k1 + k2) (Ren.comp ren2 ren1) :=
+    (e1 : StateExt st st1 ph ph1 k1 ren1)
+    (e2 : StateExt st1 st2 ph1 ph2 k2 ren2) :
+    StateExt st st2 ph ph2 (k1 + k2) (Ren.comp ren2 ren1) :=
   { hShift := shiftRen_comp e1.hShift e2.hShift
     hSt' := e2.hSt'
     phPres := fun nid => (e2.phPres (ren1 nid)).trans (e1.phPres nid)
-    nullPres := fun nid => (e2.nullPres (ren1 nid)).trans (e1.nullPres nid)
-    phFresh := fun nid hP => by
-      rcases e2.phFresh nid hP with ⟨old1, rfl⟩
-      rcases e1.phFresh old1 ((e2.phPres old1).symm.trans hP) with ⟨old0, rfl⟩
-      exact ⟨old0, rfl⟩
-    ntNullPres := fun nid b hB => e2.ntNullPres (ren1 nid) b (e1.ntNullPres nid b hB)
-    ntVarsEmptyPres := fun nid hE => e2.ntVarsEmptyPres (ren1 nid) (e1.ntVarsEmptyPres nid hE)
     ntSemPres := fun Φ2 hV2 {_} nid w =>
       (e2.ntSemPres Φ2 hV2 (ren1 nid) w).trans
         (e1.ntSemPres (Φ2.pullback ren2) (oracleValid_pullback e2.phPres hV2) nid w) }
 
 omit [DecidableEq Tok] in
 theorem StateExt.freshLoop [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
-    (hSt : StateInv st ph nl) {acc : Type}
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
+    (hSt : StateInv st ph) {acc : Type}
     (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc)
-    (hNoNull : ∀ vp ∈ defLoop.vars, nl.get vp.varId = false)
-    (hPh : ∀ vp ∈ defLoop.vars, ph.get vp.varId = true) :
+    (hCons : ∀ vp ∈ defLoop.vars, vp.seq.consNotPh ph) :
     let pL := DGNFNorm.freshLoop st defLoop
-    StateExt st ⟨st.ntSig, acc :: st.loopSig, pL.1, pL.2⟩ ph nl ph nl 0 Ren.id :=
+    StateExt st ⟨st.ntSig, acc :: st.loopSig, pL.1, pL.2⟩ ph ph 0 Ren.id :=
   { hShift := shiftRen_id
-    hSt' := freshLoop_stateInv st ph nl hSt defLoop hNoNull hPh
+    hSt' := freshLoop_stateInv st ph hSt defLoop hCons
     phPres := fun _ => rfl
-    nullPres := fun _ => rfl
-    phFresh := fun nid _ => ⟨nid, rfl⟩
-    ntNullPres := fun nid b hB => freshLoop_ntNullBound_pres st nl defLoop nid b hB
-    ntVarsEmptyPres := fun nid hE => freshLoop_ntVarsEmpty_pres st defLoop nid hE
     ntSemPres := fun Φ _ {_} nid w => freshLoop_NT_iff st Φ defLoop nid w }
 
 theorem NormPostData.toStateExt [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ctx : List Type} {Γ : CtxTp Tok ctx} {env : NormEnv st.ntSig ctx}
-    {α : Type} {g : Grammar arr Tok Payload ctx α} {tp : Tp Tok}
+    {α : Type} {g : Grammar arr Tok Payload ctx α}
     {res : NormStep arr Tok Payload st.ntSig (fun sig => Idx sig α)}
-    {k : Nat} {ph' nl' : NTPred res.st.ntSig}
-    (h : NormPostData st ph nl Γ env g tp res k ph' nl') :
-    StateExt st res.st ph nl ph' nl' k res.ren :=
+    {k : Nat} {ph' : NTPred res.st.ntSig}
+    (h : NormPostData st ph Γ env g res k ph') :
+    StateExt st res.st ph ph' k res.ren :=
   { hShift := h.hShift
     hSt' := h.hSt'
     phPres := h.phPres
-    nullPres := h.nullPres
-    phFresh := h.phFresh
-    ntNullPres := h.ntNullPres
-    ntVarsEmptyPres := h.ntVarsEmptyPres
     ntSemPres := fun Φ' hV' => (h.sem Φ' hV').1 }
 
-/-- Assemble a `NormPost` for any `StateExt` followed by `DGNFNorm.freshNT stMid defNew`.
-    Eliminates all boilerplate field assembly (`hShift`, `hSt'`, `phPres`, `nullPres`,
-    `phFresh`, `ntNullPres`, `ntVarsEmptyPres`, `valNotPh`, `freshNT_here_iff`). -/
+/-- Assemble a `NormPost` for any `StateExt` followed by `DGNFNorm.freshNT stMid defNew`. -/
 theorem StateExt.mkFreshNTPost [Action arr]
     {st stMid : OpenState arr Tok Payload}
-    {ph nl : NTPred st.ntSig} {phMid nlMid : NTPred stMid.ntSig}
+    {ph : NTPred st.ntSig} {phMid : NTPred stMid.ntSig}
     {k : Nat} {ren : Ren st.ntSig stMid.ntSig}
-    (ext : StateExt st stMid ph nl phMid nlMid k ren)
+    (ext : StateExt st stMid ph phMid k ren)
     {ctx : List Type} {Γ : CtxTp Tok ctx} {env : NormEnv st.ntSig ctx}
-    {α : Type} {g : Grammar arr Tok Payload ctx α} {tp : Tp Tok}
+    {α : Type} {g : Grammar arr Tok Payload ctx α}
     (defNew : OpenNTDef stMid.ntSig stMid.loopSig arr Tok Payload α)
-    (hPure : ∀ vp ∈ defNew.vars, nlMid.get vp.varId = true → vp.seq.extractPureMap.isSome = true)
-    (hPh : ∀ vp ∈ defNew.vars, phMid.get vp.varId = true)
-    (hEpsNull : defNew.eps.isSome = true → tp.nullable = true)
-    (hVarNull : ∀ vp ∈ defNew.vars, nlMid.get vp.varId = true →
-      tp.nullable = true ∧ vp.seq.extractPureMap.isSome = true)
-    (hGuard : tp.guarded = true → defNew.vars = [])
+    (hCons : ∀ vp ∈ defNew.vars, vp.seq.consNotPh phMid)
     (hSem : ∀ (Φ : Oracle Tok stMid.ntSig), OracleValid phMid Φ →
       ∀ (ρ : LangEnv Tok ctx), EnvSatisfies ρ Γ → EnvSemInv st (Φ.pullback ren) ρ env →
       ∀ w, defNew.MatchesDef (MatchesOpen_NT stMid Φ) (MatchesOpen_Loop stMid Φ) w ↔ MatchesG ρ g w) :
     let sNew := DGNFNorm.freshNT stMid defNew
-    NormPost st ph nl Γ env g tp ⟨sNew.st, Ren.comp sNew.ren ren, sNew.val⟩ :=
-  ⟨k + 1, phMid.weaken false, nlMid.weaken false,
+    NormPost st ph Γ env g ⟨sNew.st, Ren.comp sNew.ren ren, sNew.val⟩ :=
+  ⟨k + 1, phMid.weaken false,
     { hShift := shiftRen_comp ext.hShift shiftRen_weaken
-      hSt' := freshNT_stateInv stMid phMid nlMid ext.hSt' defNew false false
-        (fun h => by cases h) (fun h => by cases h) hPure hPh
+      hSt' := freshNT_stateInv stMid phMid ext.hSt' defNew false (fun h => by cases h) hCons
       phPres := fun nid => ext.phPres nid
-      nullPres := fun nid => ext.nullPres nid
-      phFresh := fun nid hP => by
-        cases nid with
-        | here => cases hP
-        | there nidMid =>
-          rcases ext.phFresh nidMid hP with ⟨old, rfl⟩
-          exact ⟨old, rfl⟩
-      ntNullPres := fun nid b hB =>
-        freshNT_ntNullBound_pres stMid nlMid defNew false (ren nid) b (ext.ntNullPres nid b hB)
-      ntVarsEmptyPres := fun nid hE =>
-        freshNT_ntVarsEmpty_pres stMid defNew (ren nid) (ext.ntVarsEmptyPres nid hE)
       valNotPh := rfl
-      valNullBound := by
-        refine ⟨fun hE => ?_, fun vp hM hN => ?_⟩
-        · simp only [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at hE
-          exact hEpsNull hE
-        · simp only [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at hM
-          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-          have hB := hVarNull vp0 hM0 hN
-          exact ⟨hB.1, (extractPureMap_rename Ren.weaken Ren.id _).trans hB.2⟩
-      valGuarded := fun hG => by
-        simp [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, hGuard hG]
       sem := fun Φ' hV' => by
         let ΦMid : Oracle Tok stMid.ntSig := Φ'.pullback Ren.weaken
         have hVMid : OracleValid phMid ΦMid := fun nid hF => hV' (.there nid) hF
@@ -361,25 +274,20 @@ theorem StateExt.mkFreshNTPost [Action arr]
                  (freshNT_here_iff stMid defNew Φ' (hV' .here rfl) w).trans
                    (hSem ΦMid hVMid ρ hSat hEnvSem w)⟩ }⟩
 
-/-- Special case of `StateExt.mkFreshNTPost` for leaf rules with `defNew.vars = []` and no subcalls. -/
+/-- Special case of `StateExt.mkFreshNTPost` for leaf rules with `defNew.vars = []`. -/
 theorem mkFreshNTPost_leaf [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
-    (hSt : StateInv st ph nl)
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
+    (hSt : StateInv st ph)
     {ctx : List Type} {Γ : CtxTp Tok ctx} {env : NormEnv st.ntSig ctx}
-    {α : Type} {g : Grammar arr Tok Payload ctx α} {tp : Tp Tok}
+    {α : Type} {g : Grammar arr Tok Payload ctx α}
     (defNew : OpenNTDef st.ntSig st.loopSig arr Tok Payload α)
     (hNoVars : defNew.vars = [])
-    (hEpsNull : defNew.eps.isSome = true → tp.nullable = true)
     (hSem : ∀ (Φ : Oracle Tok st.ntSig), OracleValid ph Φ →
       ∀ (ρ : LangEnv Tok ctx), EnvSatisfies ρ Γ → EnvSemInv st Φ ρ env →
       ∀ w, defNew.MatchesDef (MatchesOpen_NT st Φ) (MatchesOpen_Loop st Φ) w ↔ MatchesG ρ g w) :
-    NormPost st ph nl Γ env g tp (DGNFNorm.freshNT st defNew) :=
+    NormPost st ph Γ env g (DGNFNorm.freshNT st defNew) :=
   (StateExt.refl hSt).mkFreshNTPost defNew
     (fun _ hM => by rw [hNoVars] at hM; cases hM)
-    (fun _ hM => by rw [hNoVars] at hM; cases hM)
-    hEpsNull
-    (fun _ hM => by rw [hNoVars] at hM; cases hM)
-    (fun _ => hNoVars)
     hSem
 
 omit [DecidableEq Tok] in
@@ -424,10 +332,10 @@ omit [DecidableEq Tok] in
 /-- Shared Kleene-star loop lemma for `.foldL` and `.foldL1`: lifting a non-nullable NT
     whose language is `L` into `DGNFNorm.freshLoop` gives `StarLang L` at loop id `.here`. -/
 theorem freshLoop_of_nt_star_iff [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig} {Φ : Oracle Tok st.ntSig}
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig} {Φ : Oracle Tok st.ntSig}
     (hV : OracleValid ph Φ) {acc α : Type} (step : arr (acc × α) acc)
     (nid : Idx st.ntSig α) (hNotPh : ph.get nid = false)
-    (hBound : NTNullBound st nl nid false) (L : TokLang Tok)
+    (hNoEps : (HList.lookup nid st.nts).eps.isSome = false) (L : TokLang Tok)
     (hNT : ∀ u, MatchesOpen_NT st Φ nid u ↔ L u) (u : List Tok) :
     let bd := HList.lookup nid st.nts
     let pL := DGNFNorm.freshLoop st ⟨bd.label, α, step, bd.terms, bd.vars⟩
@@ -435,7 +343,6 @@ theorem freshLoop_of_nt_star_iff [Action arr]
   intro bd pL
   let defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc :=
     ⟨bd.label, α, step, bd.terms, bd.vars⟩
-  have hNoEps := ntNullBound_false_eps hBound
   have hStepEq : ∀ x, defLoop.MatchesStep (MatchesOpen_NT st Φ) (MatchesOpen_Loop st Φ) x ↔ L x := by
     intro x
     rw [← hNT x, matchesOpen_NT_notPh_iff hV nid hNotPh x]

@@ -87,7 +87,7 @@ inductive HasType :
       {tp1 tp2 : Tp Tok} :
       HasType Γ g1 tp1 →
       HasType Γ g2 tp2 →
-      Tp.separable tp1 tp2 = true →
+      Tp.seqSeparable tp1 tp2 = true →
       HasType Γ (.seq g1 g2) (Tp.tConcat tp1 tp2)
   | alt {Γ : CtxTp Tok ctx}
       {g1 g2 : Grammar arr Tok Payload ctx α}
@@ -172,7 +172,7 @@ inductive AnnChecked :
       {g2 : Grammar arr Tok Payload ctx β} {a2 : AnnGrammar arr Tok Payload ctx β} :
       AnnChecked Γ g1 a1 →
       AnnChecked Γ g2 a2 →
-      Tp.separable a1.tp a2.tp = true →
+      Tp.seqSeparable a1.tp a2.tp = true →
       AnnChecked Γ (.seq g1 g2) (.seq (Tp.tConcat a1.tp a2.tp) a1 a2)
   | alt {Γ : CtxTp Tok ctx}
       {g1 g2 : Grammar arr Tok Payload ctx α}
@@ -506,7 +506,7 @@ private theorem tpBoundedBy_tStar {U : List Tok} {t : Tp Tok} (h : TpBoundedBy U
 /-- Cardinality rank of `t` within token universe `U` (at most `2 + 2 * U.length`). -/
 def tpRank (U : List Tok) (t : Tp Tok) : Nat :=
   (if t.nullable then 1 else 0) +
-  (if t.guarded then 1 else 0) +
+  (if t.guarded then 0 else 1) +
   (U.filter (fun x => TokSet.mem x t.first)).length +
   (U.filter (fun x => TokSet.mem x t.flast)).length
 
@@ -581,8 +581,8 @@ private theorem tpRank_le_of_le (U : List Tok) {t1 t2 : Tp Tok} (hLe : TpLe4 t1 
     (fun x _ hx => hLe.flast x hx)
   have hN : (if t1.nullable then 1 else 0) ≤ (if t2.nullable then 1 else 0) := by
     cases hn : t1.nullable with | false => simp | true => simp [hLe.null hn]
-  have hG : (if t1.guarded then 1 else 0) ≤ (if t2.guarded then 1 else 0) := by
-    cases hg : t1.guarded with | false => simp | true => simp [hLe.guard hg]
+  have hG : (if t1.guarded then 0 else 1) ≤ (if t2.guarded then 0 else 1) := by
+    cases hg : t2.guarded with | false => cases t1.guarded <;> simp | true => simp [hLe.guard hg]
   omega
 
 private theorem exists_witness_of_setEq_false {s1 s2 : TokSet Tok}
@@ -606,8 +606,8 @@ private theorem tpRank_lt_of_le_ne (U : List Tok) {t1 t2 : Tp Tok}
     (fun x _ hx => hLe.flast x hx)
   have hN : (if t1.nullable then 1 else 0) ≤ (if t2.nullable then 1 else 0) := by
     cases hn : t1.nullable with | false => simp | true => simp [hLe.null hn]
-  have hG : (if t1.guarded then 1 else 0) ≤ (if t2.guarded then 1 else 0) := by
-    cases hg : t1.guarded with | false => simp | true => simp [hLe.guard hg]
+  have hG : (if t1.guarded then 0 else 1) ≤ (if t2.guarded then 0 else 1) := by
+    cases hg : t2.guarded with | false => cases t1.guarded <;> simp | true => simp [hLe.guard hg]
   unfold Tp.tpEq at hNe
   simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne] at hNe
   rcases hNe with ((hNullNe | hFirstNe) | hFlastNe) | hGuardNe
@@ -628,8 +628,8 @@ private theorem tpRank_lt_of_le_ne (U : List Tok) {t1 t2 : Tp Tok}
     omega
   · cases hg1 : t1.guarded <;> cases hg2 : t2.guarded
     · exact absurd (hg1.trans hg2.symm) hGuardNe
+    · have := hLe.guard hg2; rw [hg1] at this; cases this
     · simp; omega
-    · have := hLe.guard hg1; rw [hg2] at this; cases this
     · exact absurd (hg1.trans hg2.symm) hGuardNe
 
 private theorem ctxRank_le_of_le (U : List Tok) :
@@ -911,11 +911,13 @@ def checkNodeAux [TokenName Tok] : {ctx : List Type} → {α : Type} →
     { run := fun Γ => do
         let r1 ← f1.run Γ
         let r2 ← f2.run Γ
-        if hSep : Tp.separable r1.ann.tp r2.ann.tp = true then
+        if hSep : Tp.seqSeparable r1.ann.tp r2.ann.tp = true then
           let tp := Tp.tConcat r1.ann.tp r2.ann.tp
           .ok ⟨.seq tp r1.ann r2.ann, .seq r1.hAnn r2.hAnn hSep⟩
         else
-          let overlap := showTokens (TokSet.inter r1.ann.tp.flast r2.ann.tp.first)
+          let flastOv := TokSet.inter r1.ann.tp.flast r2.ann.tp.first
+          let firstOv := if r1.ann.tp.nullable then TokSet.inter r1.ann.tp.first r2.ann.tp.first else []
+          let overlap := showTokens (TokSet.union flastOv firstOv)
           .error (.notSeparable "sequence" overlap r1.ann.tp.nullable)
       bounded := fun Γ res h => by
         simp only [except_bind_eq_ok, dite_else_error_eq_ok, Except.ok.injEq] at h

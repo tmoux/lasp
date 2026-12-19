@@ -877,61 +877,131 @@ theorem freshLoop_here_iff (st : OpenState arr Tok Payload) (Φ : Oracle Tok st.
 -- 6. Syntactic & semantic normalization invariants
 -- ---------------------------------------------------------------------------
 
-/-- Sound over-approximation of when NT `nid` can be nullable, plus pure-map guard on nullable vars. -/
-def NTNullBound [Action arr] (st : OpenState arr Tok Payload) (isNull : NTPred st.ntSig)
-    {r : Type} (nid : Idx st.ntSig r) (b : Bool) : Prop :=
-  ((HList.lookup nid st.nts).eps.isSome = true → b = true) ∧
-  (∀ vp ∈ (HList.lookup nid st.nts).vars, isNull.get vp.varId = true →
-    b = true ∧ vp.seq.extractPureMap.isSome = true)
+/-- Every `.cons nid` inside `s` refers to a non-placeholder NT (`ph.get nid = false`). -/
+def NTSeq.consNotPh {ns ls : List Type} (ph : NTPred ns) :
+    {x y : Type} → NTSeq ns ls arr x y → Prop
+  | _, _, .nil => True
+  | _, _, .map _ rest => rest.consNotPh ph
+  | _, _, .cons nid rest => ph.get nid = false ∧ rest.consNotPh ph
+  | _, _, .loop _ rest => rest.consNotPh ph
 
-theorem ntNullBound_mono_pred [Action arr] {st : OpenState arr Tok Payload} {nl1 nl2 : NTPred st.ntSig}
-    (hImp : ∀ {r} (nid : Idx st.ntSig r), nl1.get nid = true → nl2.get nid = true)
-    {r : Type} {nid : Idx st.ntSig r} {b : Bool}
-    (hB : NTNullBound st nl2 nid b) : NTNullBound st nl1 nid b :=
-  ⟨hB.1, fun vp hM h1 => hB.2 vp hM (hImp vp.varId h1)⟩
+/-- Every `.cons nid` inside `s` refers to an NT strictly older than `bound` (`bound < nid.toNat`). -/
+def NTSeq.consGt {ns ls : List Type} (bound : Nat) :
+    {x y : Type} → NTSeq ns ls arr x y → Prop
+  | _, _, .nil => True
+  | _, _, .map _ rest => rest.consGt bound
+  | _, _, .cons nid rest => bound < nid.toNat ∧ rest.consGt bound
+  | _, _, .loop _ rest => rest.consGt bound
 
-theorem ntNullBound_mono_bool [Action arr] {st : OpenState arr Tok Payload} {nl : NTPred st.ntSig}
-    {r : Type} {nid : Idx st.ntSig r} {b1 b2 : Bool}
-    (hImp : b1 = true → b2 = true) (hB : NTNullBound st nl nid b1) :
-    NTNullBound st nl nid b2 :=
-  ⟨fun hE => hImp (hB.1 hE), fun vp hM hN => ⟨hImp (hB.2 vp hM hN).1, (hB.2 vp hM hN).2⟩⟩
+theorem NTSeq.consNotPh_append [Action arr] {ns ls : List Type} {ph : NTPred ns} :
+    {x y z : Type} → (s1 : NTSeq ns ls arr x y) → (s2 : NTSeq ns ls arr y z) →
+    s1.consNotPh ph → s2.consNotPh ph → (NTSeq.append s1 s2).consNotPh ph
+  | _, _, _, .nil, _, _, h2 => h2
+  | _, _, _, .cons _ rest, s2, h1, h2 => ⟨h1.1, NTSeq.consNotPh_append rest s2 h1.2 h2⟩
+  | _, _, _, .loop _ rest, s2, hR, h2 => NTSeq.consNotPh_append rest s2 hR h2
+  | _, _, _, .map _ .nil, .nil, _, _ => trivial
+  | _, _, _, .map _ .nil, .cons _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .loop _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .map _ _, _, h2 => h2
+  | _, _, _, .map _ (.cons n rest), s2, h1, h2 =>
+      NTSeq.consNotPh_append (.cons n rest) s2 h1 h2
+  | _, _, _, .map _ (.loop l rest), s2, h1, h2 =>
+      NTSeq.consNotPh_append (.loop l rest) s2 h1 h2
+  | _, _, _, .map _ (.map g rest), s2, h1, h2 =>
+      NTSeq.consNotPh_append (.map g rest) s2 h1 h2
 
-/-- Syntactic invariants maintained on every `OpenState` during `DGNFNorm.norm`. -/
+theorem NTSeq.consNotPh_rename {ns1 ns2 ls1 ls2 : List Type}
+    (rN : Ren ns1 ns2) (rL : Ren ls1 ls2)
+    {ph1 : NTPred ns1} {ph2 : NTPred ns2}
+    (hPres : ∀ {r} (nid : Idx ns1 r), ph1.get nid = false → ph2.get (rN nid) = false) :
+    {x y : Type} → (s : NTSeq ns1 ls1 arr x y) →
+    s.consNotPh ph1 → (s.rename rN rL).consNotPh ph2
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => NTSeq.consNotPh_rename rN rL hPres rest h
+  | _, _, .cons nid rest, h => ⟨hPres nid h.1, NTSeq.consNotPh_rename rN rL hPres rest h.2⟩
+  | _, _, .loop _ rest, h => NTSeq.consNotPh_rename rN rL hPres rest h
+
+theorem NTSeq.consNotPh_mono {ns ls : List Type} {ph1 ph2 : NTPred ns}
+    (hImp : ∀ {r} (nid : Idx ns r), ph1.get nid = false → ph2.get nid = false) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) →
+    s.consNotPh ph1 → s.consNotPh ph2
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => NTSeq.consNotPh_mono hImp rest h
+  | _, _, .cons nid rest, h => ⟨hImp nid h.1, NTSeq.consNotPh_mono hImp rest h.2⟩
+  | _, _, .loop _ rest, h => NTSeq.consNotPh_mono hImp rest h
+
+theorem NTSeq.consGt_append [Action arr] {ns ls : List Type} {b : Nat} :
+    {x y z : Type} → (s1 : NTSeq ns ls arr x y) → (s2 : NTSeq ns ls arr y z) →
+    s1.consGt b → s2.consGt b → (NTSeq.append s1 s2).consGt b
+  | _, _, _, .nil, _, _, h2 => h2
+  | _, _, _, .cons _ rest, s2, h1, h2 => ⟨h1.1, NTSeq.consGt_append rest s2 h1.2 h2⟩
+  | _, _, _, .loop _ rest, s2, hR, h2 => NTSeq.consGt_append rest s2 hR h2
+  | _, _, _, .map _ .nil, .nil, _, _ => trivial
+  | _, _, _, .map _ .nil, .cons _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .loop _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .map _ _, _, h2 => h2
+  | _, _, _, .map _ (.cons n rest), s2, h1, h2 =>
+      NTSeq.consGt_append (.cons n rest) s2 h1 h2
+  | _, _, _, .map _ (.loop l rest), s2, h1, h2 =>
+      NTSeq.consGt_append (.loop l rest) s2 h1 h2
+  | _, _, _, .map _ (.map g rest), s2, h1, h2 =>
+      NTSeq.consGt_append (.map g rest) s2 h1 h2
+
+theorem NTSeq.consGt_mono {ns ls : List Type} {b1 b2 : Nat} (hle : b1 ≤ b2) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) →
+    s.consGt b2 → s.consGt b1
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => NTSeq.consGt_mono hle rest h
+  | _, _, .cons _ rest, h => ⟨Nat.lt_of_le_of_lt hle h.1, NTSeq.consGt_mono hle rest h.2⟩
+  | _, _, .loop _ rest, h => NTSeq.consGt_mono hle rest h
+
+theorem NTSeq.consGt_rename_weaken {ns ls : List Type} {α : Type} (b : Nat) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) →
+    s.consGt b → (s.rename (ntSig' := α :: ns) Ren.weaken Ren.id).consGt (b + 1)
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => NTSeq.consGt_rename_weaken b rest h
+  | _, _, .cons _ rest, h => ⟨Nat.succ_lt_succ h.1, NTSeq.consGt_rename_weaken b rest h.2⟩
+  | _, _, .loop _ rest, h => NTSeq.consGt_rename_weaken b rest h
+
+theorem NTSeq.consGt_rename_weaken_zero {ns ls : List Type} {α : Type} :
+    {x y : Type} → (s : NTSeq ns ls arr x y) →
+    (s.rename (ntSig' := α :: ns) Ren.weaken Ren.id).consGt 0
+  | _, _, .nil => trivial
+  | _, _, .map _ rest => NTSeq.consGt_rename_weaken_zero rest
+  | _, _, .cons nid rest => ⟨Nat.succ_pos nid.toNat, NTSeq.consGt_rename_weaken_zero rest⟩
+  | _, _, .loop _ rest => NTSeq.consGt_rename_weaken_zero rest
+
+theorem NTSeq.consGt_rename_loop {ns ls1 ls2 : List Type} (rL : Ren ls1 ls2) (b : Nat) :
+    {x y : Type} → (s : NTSeq ns ls1 arr x y) →
+    s.consGt b → (s.rename Ren.id rL).consGt b
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => NTSeq.consGt_rename_loop rL b rest h
+  | _, _, .cons _ rest, h => ⟨h.1, NTSeq.consGt_rename_loop rL b rest h.2⟩
+  | _, _, .loop _ rest, h => NTSeq.consGt_rename_loop rL b rest h
+
+/-- Streamlined syntactic invariants maintained on every `OpenState` during semantic soundness:
+    active placeholders are empty, and every `.cons` inside any `VarProd` targets a non-placeholder NT. -/
 structure StateInv [Action arr] (st : OpenState arr Tok Payload)
-    (activePh isNull : NTPred st.ntSig) : Prop where
+    (activePh : NTPred st.ntSig) : Prop where
   phEmpty : ∀ {r} (nid : Idx st.ntSig r),
     activePh.get nid = true → HList.lookup nid st.nts = OpenNTDef.empty
-  nullImpliesPh : ∀ {r} (nid : Idx st.ntSig r),
-    isNull.get nid = true → activePh.get nid = true
-  ntPureNull : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
-    vp ∈ (HList.lookup nid st.nts).vars → isNull.get vp.varId = true →
-    vp.seq.extractPureMap.isSome = true
-  loopNoNull : ∀ {acc} (lid : Idx st.loopSig acc)
+  ntConsNotPh : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
+    vp ∈ (HList.lookup nid st.nts).vars → vp.seq.consNotPh activePh
+  loopConsNotPh : ∀ {acc} (lid : Idx st.loopSig acc)
     (vp : VarProd st.ntSig st.loopSig arr (HList.lookup lid st.loops).elem),
-    vp ∈ (HList.lookup lid st.loops).vars → isNull.get vp.varId = false
-  ntVarsArePh : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
-    vp ∈ (HList.lookup nid st.nts).vars → activePh.get vp.varId = true
-  loopVarsArePh : ∀ {acc} (lid : Idx st.loopSig acc)
-    (vp : VarProd st.ntSig st.loopSig arr (HList.lookup lid st.loops).elem),
-    vp ∈ (HList.lookup lid st.loops).vars → activePh.get vp.varId = true
+    vp ∈ (HList.lookup lid st.loops).vars → vp.seq.consNotPh activePh
 
 /-- An oracle is valid w.r.t. `activePh` if it only assigns languages to active placeholders. -/
 def OracleValid {ntSig : List Type} (activePh : NTPred ntSig) (Φ : Oracle Tok ntSig) : Prop :=
   ∀ {r} (nid : Idx ntSig r), activePh.get nid = false → Φ.get nid = none
 
-/-- Syntactic invariant linking `Γ : CtxTp` to `env : NormEnv`. -/
-def EnvSynInv [Action arr] (st : OpenState arr Tok Payload) (activePh isNull : NTPred st.ntSig)
-    {ctx : List Type} (Γ : CtxTp Tok ctx) (env : NormEnv st.ntSig ctx) : Prop :=
+/-- Syntactic invariant linking `env : NormEnv` to active placeholders `activePh`. -/
+def EnvSynInv [Action arr] (st : OpenState arr Tok Payload) (activePh : NTPred st.ntSig)
+    {ctx : List Type} (_Γ : CtxTp Tok ctx) (env : NormEnv st.ntSig ctx) : Prop :=
   ∀ {α : Type} (i : Idx ctx α),
     match HList.lookup i env with
-    | .envFix alpha =>
-        activePh.get alpha = true ∧
-        isNull.get alpha = (CtxTp.lookup i Γ).nullable ∧
-        (CtxTp.lookup i Γ).guarded = false
-    | .envLet nid =>
-        activePh.get nid = false ∧
-        NTNullBound st isNull nid (CtxTp.lookup i Γ).nullable ∧
-        ((CtxTp.lookup i Γ).guarded = true → (HList.lookup nid st.nts).vars = [])
+    | .envFix alpha => activePh.get alpha = true
+    | .envLet nid => activePh.get nid = false
 
 /-- Semantic invariant linking `ρ : LangEnv` to `env : NormEnv` under oracle `Φ`. -/
 def EnvSemInv (st : OpenState arr Tok Payload) (Φ : Oracle Tok st.ntSig)
@@ -940,18 +1010,6 @@ def EnvSemInv (st : OpenState arr Tok Payload) (Φ : Oracle Tok st.ntSig)
     match HList.lookup i env with
     | .envFix alpha => Φ.get alpha = some (HList.lookup i ρ)
     | .envLet nid => ∀ w, MatchesOpen_NT st Φ nid w ↔ HList.lookup i ρ w
-
-theorem freshNT_ntNullBound_pres [Action arr]
-    (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig)
-    {α : Type} (defNT : OpenNTDef st.ntSig st.loopSig arr Tok Payload α) (v : Bool)
-    {r : Type} (nid : Idx st.ntSig r) (b : Bool)
-    (hB : NTNullBound st nl nid b) :
-    NTNullBound (DGNFNorm.freshNT st defNT).st (nl.weaken v) (.there nid) b := by
-  simp only [NTNullBound, DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename]
-  refine ⟨fun hE => hB.1 hE, fun vp hM hN => ?_⟩
-  rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-  simp only [VarProd.rename, extractPureMap_rename]
-  exact hB.2 vp0 hM0 hN
 
 theorem freshNT_ntVarsEmpty_pres
     (st : OpenState arr Tok Payload)
@@ -962,18 +1020,15 @@ theorem freshNT_ntVarsEmpty_pres
   simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename, hE, List.map_nil]
 
 theorem freshNT_stateInv [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
-    (hSt : StateInv st ph nl)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
+    (hSt : StateInv st ph)
     {α : Type} (defNT : OpenNTDef st.ntSig st.loopSig arr Tok Payload α)
-    (vPh vNl : Bool)
+    (vPh : Bool)
     (hHereEmpty : vPh = true → defNT = OpenNTDef.empty)
-    (hHereNullImp : vNl = true → vPh = true)
-    (hHerePure : ∀ vp ∈ defNT.vars, nl.get vp.varId = true → vp.seq.extractPureMap.isSome = true)
-    (hHereVarsPh : ∀ vp ∈ defNT.vars, ph.get vp.varId = true) :
-    StateInv (DGNFNorm.freshNT st defNT).st (ph.weaken vPh) (nl.weaken vNl) := by
+    (hHereCons : ∀ vp ∈ defNT.vars, vp.seq.consNotPh ph) :
+    StateInv (DGNFNorm.freshNT st defNT).st (ph.weaken vPh) := by
   simp only [DGNFNorm.freshNT]
-  refine { phEmpty := ?_, nullImpliesPh := ?_, ntPureNull := ?_, loopNoNull := ?_,
-           ntVarsArePh := ?_, loopVarsArePh := ?_ }
+  refine { phEmpty := ?_, ntConsNotPh := ?_, loopConsNotPh := ?_ }
   · intro r nid hP
     cases nid with
     | here =>
@@ -981,56 +1036,28 @@ theorem freshNT_stateInv [Action arr]
       simp only [lookup_here]; rw [hE]; rfl
     | there nid' =>
       simp only [lookup_there, lookup_hlist_map, hSt.phEmpty nid' hP]; rfl
-  · intro r nid hN
-    cases nid with
-    | here => exact hHereNullImp hN
-    | there nid' => exact hSt.nullImpliesPh nid' hN
-  · intro r nid vp hM hN
-    cases nid with
-    | here =>
-      simp only [lookup_here, OpenNTDef.rename] at hM
-      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      simp only [VarProd.rename, extractPureMap_rename]
-      exact hHerePure vp0 hM0 hN
-    | there nid' =>
-      simp only [lookup_there, lookup_hlist_map, OpenNTDef.rename] at hM
-      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      simp only [VarProd.rename, extractPureMap_rename]
-      exact hSt.ntPureNull nid' vp0 hM0 hN
-  · intro acc lid vp hM
-    have hGo : ∀ (d : OpenLoopDef (α :: st.ntSig) st.loopSig arr Tok Payload acc)
-        (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc),
-        d = d0.rename Ren.weaken Ren.id →
-        (∀ vp0 ∈ d0.vars, nl.get vp0.varId = false) →
-        ∀ vp' : VarProd (α :: st.ntSig) st.loopSig arr d.elem,
-          vp' ∈ d.vars → (nl.weaken vNl).get vp'.varId = false := by
-      intro d d0 hd h0 vp' hM'
-      subst hd
-      rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
-      exact h0 vp0 hM0
-    exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopNoNull lid) vp hM
   · intro r nid vp hM
     cases nid with
     | here =>
       simp only [lookup_here, OpenNTDef.rename] at hM
       rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      exact hHereVarsPh vp0 hM0
+      exact NTSeq.consNotPh_rename Ren.weaken Ren.id (fun _ h => h) vp0.seq (hHereCons vp0 hM0)
     | there nid' =>
       simp only [lookup_there, lookup_hlist_map, OpenNTDef.rename] at hM
       rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      exact hSt.ntVarsArePh nid' vp0 hM0
+      exact NTSeq.consNotPh_rename Ren.weaken Ren.id (fun _ h => h) vp0.seq (hSt.ntConsNotPh nid' vp0 hM0)
   · intro acc lid vp hM
     have hGo : ∀ (d : OpenLoopDef (α :: st.ntSig) st.loopSig arr Tok Payload acc)
         (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc),
         d = d0.rename Ren.weaken Ren.id →
-        (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+        (∀ vp0 ∈ d0.vars, vp0.seq.consNotPh ph) →
         ∀ vp' : VarProd (α :: st.ntSig) st.loopSig arr d.elem,
-          vp' ∈ d.vars → (ph.weaken vPh).get vp'.varId = true := by
+          vp' ∈ d.vars → vp'.seq.consNotPh (ph.weaken vPh) := by
       intro d d0 hd h0 vp' hM'
       subst hd
       rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
-      exact h0 vp0 hM0
-    exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopVarsArePh lid) vp hM
+      exact NTSeq.consNotPh_rename Ren.weaken Ren.id (fun _ h => h) vp0.seq (h0 vp0 hM0)
+    exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopConsNotPh lid) vp hM
 
 theorem freshLoop_ntVarsEmpty_pres
     (st : OpenState arr Tok Payload)
@@ -1040,72 +1067,36 @@ theorem freshLoop_ntVarsEmpty_pres
     (HList.lookup nid (freshLoopState st defLoop).nts).vars = [] := by
   simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename, hE, List.map_nil]
 
-theorem freshLoop_ntNullBound_pres [Action arr]
-    (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig)
-    {acc : Type} (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc)
-    {r : Type} (nid : Idx st.ntSig r) (b : Bool)
-    (hB : NTNullBound st nl nid b) :
-    NTNullBound (freshLoopState st defLoop) nl nid b := by
-  simp only [NTNullBound, freshLoopState, lookup_hlist_map, OpenNTDef.rename]
-  refine ⟨fun hE => hB.1 hE, fun vp hM hN => ?_⟩
-  rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-  simp only [VarProd.rename, extractPureMap_rename]
-  exact hB.2 vp0 hM0 hN
-
 theorem freshLoop_stateInv [Action arr]
-    (st : OpenState arr Tok Payload) (ph nl : NTPred st.ntSig)
-    (hSt : StateInv st ph nl)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
+    (hSt : StateInv st ph)
     {acc : Type} (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc)
-    (hDefLoopNoNull : ∀ vp ∈ defLoop.vars, nl.get vp.varId = false)
-    (hDefLoopVarsPh : ∀ vp ∈ defLoop.vars, ph.get vp.varId = true) :
-    StateInv (freshLoopState st defLoop) ph nl := by
-  refine { phEmpty := ?_, nullImpliesPh := hSt.nullImpliesPh, ntPureNull := ?_, loopNoNull := ?_,
-           ntVarsArePh := ?_, loopVarsArePh := ?_ }
+    (hDefLoopCons : ∀ vp ∈ defLoop.vars, vp.seq.consNotPh ph) :
+    StateInv (freshLoopState st defLoop) ph := by
+  refine { phEmpty := ?_, ntConsNotPh := ?_, loopConsNotPh := ?_ }
   · intro r nid hP
     simp only [freshLoopState, lookup_hlist_map, hSt.phEmpty nid hP]; rfl
-  · intro r nid vp hM hN
-    simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename] at hM
-    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-    simp only [VarProd.rename, extractPureMap_rename]
-    exact hSt.ntPureNull nid vp0 hM0 hN
-  · intro acc' lid vp hM
-    cases lid with
-    | here =>
-      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      exact hDefLoopNoNull vp0 hM0
-    | there lid' =>
-      have hGo : ∀ (d : OpenLoopDef st.ntSig (acc :: st.loopSig) arr Tok Payload acc')
-          (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc'),
-          d = d0.rename Ren.id Ren.weaken →
-          (∀ vp0 ∈ d0.vars, nl.get vp0.varId = false) →
-          ∀ vp' : VarProd st.ntSig (acc :: st.loopSig) arr d.elem,
-            vp' ∈ d.vars → nl.get vp'.varId = false := by
-        intro d d0 hd h0 vp' hM'
-        subst hd
-        rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
-        exact h0 vp0 hM0
-      exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopNoNull lid') vp hM
   · intro r nid vp hM
     simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename] at hM
     rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-    exact hSt.ntVarsArePh nid vp0 hM0
+    exact NTSeq.consNotPh_rename Ren.id Ren.weaken (fun _ h => h) vp0.seq (hSt.ntConsNotPh nid vp0 hM0)
   · intro acc' lid vp hM
     cases lid with
     | here =>
       rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-      exact hDefLoopVarsPh vp0 hM0
+      exact NTSeq.consNotPh_rename Ren.id Ren.weaken (fun _ h => h) vp0.seq (hDefLoopCons vp0 hM0)
     | there lid' =>
       have hGo : ∀ (d : OpenLoopDef st.ntSig (acc :: st.loopSig) arr Tok Payload acc')
           (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc'),
           d = d0.rename Ren.id Ren.weaken →
-          (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+          (∀ vp0 ∈ d0.vars, vp0.seq.consNotPh ph) →
           ∀ vp' : VarProd st.ntSig (acc :: st.loopSig) arr d.elem,
-            vp' ∈ d.vars → ph.get vp'.varId = true := by
+            vp' ∈ d.vars → vp'.seq.consNotPh ph := by
         intro d d0 hd h0 vp' hM'
         subst hd
         rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
-        exact h0 vp0 hM0
-      exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopVarsArePh lid') vp hM
+        exact NTSeq.consNotPh_rename Ren.id Ren.weaken (fun _ h => h) vp0.seq (h0 vp0 hM0)
+      exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopConsNotPh lid') vp hM
 
 end OpenSemantics
 end Lasp

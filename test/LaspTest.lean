@@ -85,6 +85,31 @@ private def runNegativeTests : IO Unit := do
   | .error (.notSeparable _ _ true) => assertTrue "rejects nullable manyFoldL body" true
   | _ => assertTrue "rejects nullable manyFoldL body" false
 
+  -- (f2) Nullable left recursion:
+  --      `fix (fun e => ((a?) *>> e) <|> b)` fails `.notApart` (FIRST('a'?) ∪ FIRST(e) collides with 'b'),
+  --      and `fix2 (fun p q => ((a?) *>> q, b))` fails `.unguardedFix` (`q` appears unguarded after nullable `a?`).
+  let badNullLeftRec : EnumGrammar BadTok Unit :=
+    fix fun e => (option (enumTok BadTok.a) *>> e) <|> enumTok BadTok.b
+  match Typecheck.typecheck (Hoas.toGrammar badNullLeftRec) with
+  | .error (.notApart _ _ _) => assertTrue "rejects nullable left recursion ((a? *>> e) <|> b) (raw)" true
+  | _ => assertTrue "rejects nullable left recursion ((a? *>> e) <|> b) (raw)" false
+  match Typecheck.typecheck (Rewrite.rewrite (Hoas.toGrammar badNullLeftRec)) with
+  | .error (.notApart _ _ _) => assertTrue "rejects nullable left recursion ((a? *>> e) <|> b) (rewritten)" true
+  | _ => assertTrue "rejects nullable left recursion ((a? *>> e) <|> b) (rewritten)" false
+  let badUnguardedNullSeq : EnumGrammar BadTok Unit :=
+    (fix2 fun _p q => (option (enumTok BadTok.a) *>> q, enumTok BadTok.b)).1
+  match Typecheck.typecheck (Hoas.toGrammar badUnguardedNullSeq) with
+  | .error (.unguardedFix _) => assertTrue "rejects unguarded var after nullable prefix in fix2 (raw)" true
+  | _ => assertTrue "rejects unguarded var after nullable prefix in fix2 (raw)" false
+  match Typecheck.typecheck (Rewrite.rewrite (Hoas.toGrammar badUnguardedNullSeq)) with
+  | .error (.unguardedFix _) => assertTrue "rejects unguarded var after nullable prefix in fix2 (rewritten)" true
+  | _ => assertTrue "rejects unguarded var after nullable prefix in fix2 (rewritten)" false
+
+  -- (f3) Duplicate identical token branch remains rejected even after leftFactor
+  match Typecheck.typecheck (Rewrite.rewrite (Hoas.toGrammar badAlt)) with
+  | .error (.notApart _ _ true) => assertTrue "rejects duplicate branch (a <|> a) even after leftFactor" true
+  | _ => assertTrue "rejects duplicate branch (a <|> a) even after leftFactor" false
+
   -- (g) Empty lexer rejected
   let emptyLex : EnumLexer ByteArray BadTok := []
   match Lexer.canonicalize emptyLex with
@@ -208,6 +233,205 @@ private partial def stdHdrLoop (acc : Array (String × String)) :
   match ← Std.Http.Protocol.H1.parseSingleHeader {} with
   | none => return acc
   | some h => stdHdrLoop (acc.push h)
+
+-- ---------------------------------------------------------------------------
+-- 8. Full Unrestricted LL(1) & Verified Grammar Rewrite Tests
+-- ---------------------------------------------------------------------------
+
+inductive ExprTok where
+  | num | plus | minus | lp | rp | kwA | kwB | kwC
+  deriving DecidableEq, Repr
+
+instance : TokenName ExprTok where
+  tokenName
+    | .num => "NUM" | .plus => "'+'" | .minus => "'-'"
+    | .lp => "'('" | .rp => "')'"
+    | .kwA => "'a'" | .kwB => "'b'" | .kwC => "'c'"
+
+def ExprPayload : ExprTok → Type
+  | .num => Int
+  | _ => Unit
+
+def exprLexer : StagedLexer ByteArray ExprTok ExprPayload :=
+  [ Regex.plus (Regex.digit) ==> emitInt .num
+  , Regex.char '+' ==> emit .plus
+  , Regex.char '-' ==> emit .minus
+  , Regex.char '(' ==> emit .lp
+  , Regex.char ')' ==> emit .rp
+  , Regex.char 'a' ==> emit .kwA
+  , Regex.char 'b' ==> emit .kwB
+  , Regex.char 'c' ==> emit .kwC
+  , Regex.plus (Regex.oneOf " \t\r\n") ==> skip
+  ]
+
+-- (1) Full LL(1) nullable-left sequencing: optional sign + chained optionals + many before num
+def signedNumGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  let optSign : Hoas _ SAct ExprTok ExprPayload Int :=
+    (replace (tok ExprTok.minus) (const% (-1 : Int))) <|> eps (const% (1 : Int))
+  map (act% fun (p : Int × Int) => p.1 * p.2) (seq optSign (tok ExprTok.num))
+
+def chainedNullGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  let optA : Hoas _ SAct ExprTok ExprPayload Int :=
+    (replace (tok ExprTok.kwA) (const% (100 : Int))) <|> eps (const% (0 : Int))
+  let optB : Hoas _ SAct ExprTok ExprPayload Int :=
+    (replace (tok ExprTok.kwB) (const% (10 : Int))) <|> eps (const% (0 : Int))
+  let manyC : Hoas _ SAct ExprTok ExprPayload Int :=
+    manyFoldL (act% fun (p : Int × Unit) => p.1 + 1) (const% (0 : Int)) (tok ExprTok.kwC)
+  map (act% fun (p : ((Int × Int) × Int) × Int) => p.1.1.1 + p.1.1.2 + p.1.2 * 1000 + p.2)
+    (seq (seq (seq optA optB) manyC) (tok ExprTok.num))
+
+-- (2) Mutually recursive nullable placeholders on the left of `seq`:
+--     Q ::= 'a' Q | ε,  R ::= 'b' Q R | ε  (tests `expandNullSeq` + right-to-left `elimNTsAux`!)
+def mutualNullGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  (fix2 fun q r =>
+    let qBody :=
+      map (act% fun (n : Int) => n + 1) (seqR (tok ExprTok.kwA) q)
+      <|> eps (const% (0 : Int))
+    let rBody :=
+      map (act% fun (p : Int × Int) => p.1 + p.2 + 10) (seqR (tok ExprTok.kwB) (seq q r))
+      <|> eps (const% (0 : Int))
+    (qBody, rBody)).2
+
+-- (3) Direct left-recursion: S ::= S '(' S ')' | ε (exact Dyck pair counter)
+def leftRecDyckGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  fix fun s =>
+    map (act% fun (p : Int × Int) => p.1 + p.2 + 1)
+      (seq s (between (tok ExprTok.lp) (tok ExprTok.rp) s))
+    <|> eps (const% (0 : Int))
+
+-- (4) Multi-branch direct left-recursion: E ::= E '+' NUM | E '-' NUM | NUM (left-associative!)
+def leftRecArithGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  fix fun e =>
+    map (act% fun (p : Int × Int) => p.1 + p.2) (seq e (seqR (tok ExprTok.plus) (tok ExprTok.num)))
+    <|> map (act% fun (p : Int × Int) => p.1 - p.2) (seq e (seqR (tok ExprTok.minus) (tok ExprTok.num)))
+    <|> tok ExprTok.num
+
+-- (5) Multi-token left-factoring:
+--     ('a' 'b' NUM) | ('a' 'b' '(' NUM ')') | ('a' NUM)
+def multiFactorGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  map (act% fun (n : Int) => n + 100) (seqR (tok ExprTok.kwA) (seqR (tok ExprTok.kwB) (tok ExprTok.num)))
+  <|> map (act% fun (n : Int) => n + 200) (seqR (tok ExprTok.kwA) (seqR (tok ExprTok.kwB) (between (tok ExprTok.lp) (tok ExprTok.rp) (tok ExprTok.num))))
+  <|> map (act% fun (n : Int) => n + 300) (seqR (tok ExprTok.kwA) (tok ExprTok.num))
+
+-- (6) Prefix subsumption left-factoring: NUM | NUM '(' NUM ')'
+def callOrVarGrammar : StagedGrammar ExprTok ExprPayload Int :=
+  tok ExprTok.num
+  <|> map (act% fun (p : Int × Int) => p.1 * 100 + p.2)
+        (seq (tok ExprTok.num) (between (tok ExprTok.lp) (tok ExprTok.rp) (tok ExprTok.num)))
+
+compile_parser parseSignedNum    (exprLexer, signedNumGrammar)
+compile_parser parseChainedNull  (exprLexer, chainedNullGrammar)
+compile_parser parseMutualNull   (exprLexer, mutualNullGrammar)
+compile_parser parseLeftRecDyck  (exprLexer, leftRecDyckGrammar)
+compile_parser parseLeftRecArith (exprLexer, leftRecArithGrammar)
+compile_parser parseMultiFactor  (exprLexer, multiFactorGrammar)
+compile_parser parseCallOrVar    (exprLexer, callOrVarGrammar)
+
+private def runUnstagedRaw [DecidableEq Tok] [TokenName Tok]
+    (lex : StagedLexer ByteArray Tok Payload)
+    (g : Grammar SAct Tok Payload [] α) (bs : ByteArray) : Except String α :=
+  match Lexer.canonicalize lex with
+  | .error e => .error s!"lex: {e}"
+  | .ok cl =>
+    match Typecheck.typecheck g with
+    | .error e => .error s!"typecheck: {e}"
+    | .ok cg =>
+      let dgnf := DGNFNorm.normalize cg
+      match Fusion.interpFused (Fusion.fuse cl dgnf) bs with
+      | .ok v => .ok v
+      | .error e => .error (e.pretty bs)
+
+private def runLL1AndRewriteTests : IO Unit := do
+  IO.println "=== 8. Full Unrestricted LL(1) & Verified Grammar Rewrite Tests ==="
+  -- (a) Raw typecheck WITHOUT any rewrite accepts unrestricted nullable-left LL(1)
+  assertTrue "raw typecheck accepts nullable-left signedNumGrammar"
+    (Typecheck.typecheck (Hoas.toGrammar signedNumGrammar)).isOk
+  assertTrue "raw typecheck accepts chainedNullGrammar (opt + opt + many + num)"
+    (Typecheck.typecheck (Hoas.toGrammar chainedNullGrammar)).isOk
+  assertTrue "raw typecheck accepts mutualNullGrammar (nullable fix2 on left of seq)"
+    (Typecheck.typecheck (Hoas.toGrammar mutualNullGrammar)).isOk
+
+  -- (b) Differential checks: compiled == raw-unstaged == expected
+  for (s, exp) in #[("42", (42 : Int)), ("-42", (-42 : Int)), ("0", (0 : Int))] do
+    let bs := s.toUTF8
+    match parseSignedNum bs, runUnstagedRaw exprLexer (Hoas.toGrammar signedNumGrammar) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"signedNum({s}) compiled == expected" v1 exp
+      assertEq s!"signedNum({s}) raw-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"signedNum failed on {s}"
+
+  for (s, exp) in #[("7", (7 : Int)), ("a 7", (107 : Int)), ("b 7", (17 : Int)),
+                    ("c c 7", (2007 : Int)), ("a b c c c 5", (3115 : Int))] do
+    let bs := s.toUTF8
+    match parseChainedNull bs, runUnstagedRaw exprLexer (Hoas.toGrammar chainedNullGrammar) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"chainedNull({s}) compiled == expected" v1 exp
+      assertEq s!"chainedNull({s}) raw-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"chainedNull failed on {s}"
+
+  for (s, exp) in #[("", (0 : Int)), ("b", (10 : Int)), ("b a a", (12 : Int)),
+                    ("b a b a a a b", (34 : Int))] do
+    let bs := s.toUTF8
+    match parseMutualNull bs, runUnstagedRaw exprLexer (Hoas.toGrammar mutualNullGrammar) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"mutualNull({s}) compiled == expected" v1 exp
+      assertEq s!"mutualNull({s}) raw-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"mutualNull failed on {s}"
+
+  -- (c) Direct left recursion: S ::= S '(' S ')' | ε
+  assertTrue "raw typecheck rejects unrewritten leftRecDyckGrammar"
+    (!(Typecheck.typecheck (Hoas.toGrammar leftRecDyckGrammar)).isOk)
+  assertTrue "elimDirectLeftRec makes leftRecDyckGrammar typecheck"
+    (Typecheck.typecheck (Rewrite.elimDirectLeftRec (Hoas.toGrammar leftRecDyckGrammar))).isOk
+  for (s, exp) in #[("", (0 : Int)), ("()", (1 : Int)), ("()()", (2 : Int)),
+                    ("(()())", (3 : Int)), ("(()(()))()", (5 : Int))] do
+    let bs := s.toUTF8
+    match parseLeftRecDyck bs, runUnstagedRaw exprLexer (Rewrite.rewrite (Hoas.toGrammar leftRecDyckGrammar)) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"leftRecDyck({s}) compiled == expected" v1 exp
+      assertEq s!"leftRecDyck({s}) rewritten-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"leftRecDyck failed on {s}"
+
+  -- (d) Multi-branch direct left recursion: E ::= E '+' NUM | E '-' NUM | NUM (left-associative!)
+  assertTrue "raw typecheck rejects unrewritten leftRecArithGrammar"
+    (!(Typecheck.typecheck (Hoas.toGrammar leftRecArithGrammar)).isOk)
+  for (s, exp) in #[("42", (42 : Int)), ("10 - 3 - 2", (5 : Int)),
+                    ("10 - 3 + 2 - 4", (5 : Int)), ("1 + 2 + 3 + 4", (10 : Int))] do
+    let bs := s.toUTF8
+    match parseLeftRecArith bs, runUnstagedRaw exprLexer (Rewrite.rewrite (Hoas.toGrammar leftRecArithGrammar)) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"leftRecArith({s}) compiled == expected (left-assoc)" v1 exp
+      assertEq s!"leftRecArith({s}) rewritten-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"leftRecArith failed on {s}"
+
+  -- (e) Multi-token left-factoring
+  assertTrue "raw typecheck rejects unfactored multiFactorGrammar"
+    (!(Typecheck.typecheck (Hoas.toGrammar multiFactorGrammar)).isOk)
+  for (s, exp) in #[("a b 5", (105 : Int)), ("a b (5)", (205 : Int)), ("a 5", (305 : Int))] do
+    let bs := s.toUTF8
+    match parseMultiFactor bs, runUnstagedRaw exprLexer (Rewrite.leftFactor (Hoas.toGrammar multiFactorGrammar)) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"multiFactor({s}) compiled == expected" v1 exp
+      assertEq s!"multiFactor({s}) leftFactor-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"multiFactor failed on {s}"
+
+  -- (f) Prefix subsumption left-factoring: NUM | NUM '(' NUM ')'
+  assertTrue "raw typecheck rejects unfactored callOrVarGrammar"
+    (!(Typecheck.typecheck (Hoas.toGrammar callOrVarGrammar)).isOk)
+  for (s, exp) in #[("5", (5 : Int)), ("5(3)", (503 : Int))] do
+    let bs := s.toUTF8
+    match parseCallOrVar bs, runUnstagedRaw exprLexer (Rewrite.leftFactor (Hoas.toGrammar callOrVarGrammar)) bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"callOrVar({s}) compiled == expected" v1 exp
+      assertEq s!"callOrVar({s}) leftFactor-unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"callOrVar failed on {s}"
+
+  -- (g) Standalone unfoldNullableSeq pass preserves semantics
+  for (s, exp) in #[("42", (42 : Int)), ("-42", (-42 : Int))] do
+    let bs := s.toUTF8
+    match runUnstagedRaw exprLexer (Rewrite.unfoldNullableSeq (Hoas.toGrammar signedNumGrammar)) bs with
+    | .ok v => assertEq s!"unfoldNullableSeq(signedNum)({s}) == expected" v exp
+    | .error e => throw <| IO.userError s!"unfoldNullableSeq failed on {s}: {e}"
 
 def main : IO Unit := do
   runNegativeTests
@@ -369,4 +593,5 @@ def main : IO Unit := do
     assertEq "StdHttpPoc == H1 body start offset (prefix preservation)" posLasp.toNat posStd
   | e1, e2 =>
     throw <| IO.userError s!"HTTP head mismatch: std={e1.isOk}, lasp={e2.isOk}"
+  runLL1AndRewriteTests
   IO.println "\nALL LASP TESTS PASSED!"

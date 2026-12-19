@@ -9,6 +9,7 @@ import Lasp.Hoas
 import Lasp.Lexer
 import Lasp.Regex
 import Lasp.Regex.ByteSet
+import Lasp.Rewrite
 import Lasp.Runtime
 import Lasp.Token
 import Lasp.Typecheck
@@ -156,7 +157,7 @@ def buildPlan {Tok : Type} [DecidableEq Tok] [TokenName Tok]
   match Lexer.canonicalize lex with
   | .error e => .error s!"Lexer error: {e}"
   | .ok canonLex =>
-    match Typecheck.typecheck (Hoas.toGrammar g) with
+    match Typecheck.typecheck (Rewrite.rewrite (Hoas.toGrammar g)) with
     | .error e => .error s!"Grammar typecheck error: {e}"
     | .ok checked =>
       let dgnf := DGNFNorm.normalize checked
@@ -180,6 +181,7 @@ private inductive TyDesc where
   | unit
   | raw (s : String)
   | prod (a b : TyDesc)
+  | sum (a b : TyDesc)
   deriving BEq, Repr, Inhabited
 
 namespace TyDesc
@@ -221,25 +223,30 @@ partial def parse (s : String) : TyDesc :=
   if t.isEmpty then .unknown
   else if t == "Unit" || t == "PUnit" then .unit
   else
-    -- Only split top-level `×` if there is no looser top-level `→` or `⊕`
-    match splitTop t '→', splitTop t '⊕' with
-    | some _, _ | _, some _ => .raw t
-    | none, none =>
-      match splitTop t '×' with
-      | some (a, b) => .prod (parse a) (parse b)
-      | none => .raw t
+    -- Respect operator precedence: `→` loosest, then `⊕`, then `×`
+    match splitTop t '→' with
+    | some _ => .raw t
+    | none =>
+      match splitTop t '⊕' with
+      | some (a, b) => .sum (parse a) (parse b)
+      | none =>
+        match splitTop t '×' with
+        | some (a, b) => .prod (parse a) (parse b)
+        | none => .raw t
 
 partial def render : TyDesc → String
   | .unknown => "Unit"
   | .unit => "Unit"
   | .raw s => s
   | .prod a b => s!"(({a.render}) × ({b.render}))"
+  | .sum a b => s!"(({a.render}) ⊕ ({b.render}))"
 
 def merge (a b : TyDesc) : TyDesc :=
   match a, b with
   | .unknown, x => x
   | x, .unknown => x
   | .prod a1 a2, .prod b1 b2 => .prod (merge a1 b1) (merge a2 b2)
+  | .sum a1 a2, .sum b1 b2 => .sum (merge a1 b1) (merge a2 b2)
   | x, _ => x
 
 /-- Extract codomain of an arrow type `A → B` represented as a `TyDesc`. -/
@@ -264,7 +271,26 @@ private partial def inferActCod (inTy : TyDesc) : ActExpr → TyDesc
     match inTy with
     | .prod fnTy _ => fnTy.codomainOf
     | _ => .unknown
+  | .inl => .sum inTy .unknown
+  | .inr => .sum .unknown inTy
+  | .casePair f g =>
+    match inTy with
+    | .prod a (.sum b c) => TyDesc.merge (inferActCod (.prod a b) f) (inferActCod (.prod a c) g)
+    | .prod a _ => TyDesc.merge (inferActCod (.prod a .unknown) f) (inferActCod (.prod a .unknown) g)
+    | _ => TyDesc.merge (inferActCod .unknown f) (inferActCod .unknown g)
   | .raw _ _ _ cod => if cod.isEmpty then .unknown else TyDesc.parse cod
+
+private partial def inferStepAccTy : ActExpr → TyDesc
+  | .unit => .unit
+  | .raw _ _ dom cod =>
+    if !cod.isEmpty then TyDesc.parse cod
+    else
+      match TyDesc.parse dom with
+      | .prod a _ => a
+      | _ => .unknown
+  | .casePair f g => TyDesc.merge (inferStepAccTy f) (inferStepAccTy g)
+  | .comp f _ => inferActCod .unknown f
+  | _ => .unknown
 
 private def inferPayloadTy : PlanPayload → TyDesc
   | .unit => .unit
@@ -275,23 +301,15 @@ private def inferPayloadTy : PlanPayload → TyDesc
   | .withSpan e => inferActCod (.raw "Lasp.Runtime.ByteSpan") e
 
 private def inferPlanTypes (plan : CompiledPlan) (startTySrc : String) :
-    Array TyDesc × Array TyDesc := Id.run do
+    Array TyDesc × Array TyDesc × Array TyDesc := Id.run do
   let mut ntTys : Array TyDesc := Array.replicate plan.nts.size .unknown
   let mut loopAccTys : Array TyDesc := Array.replicate plan.loops.size .unknown
+  let mut loopElemTys : Array TyDesc := Array.replicate plan.loops.size .unknown
   if plan.startNT < ntTys.size then
     ntTys := ntTys.set! plan.startNT (TyDesc.parse startTySrc)
   -- Seed loop accumulator types from loop step actions if available
   for l in plan.loops do
-    let accTy :=
-      match l.step with
-      | .unit => TyDesc.unit
-      | .raw _ _ dom cod =>
-        if !cod.isEmpty then TyDesc.parse cod
-        else
-          match TyDesc.parse dom with
-          | .prod a _ => a
-          | _ => .unknown
-      | _ => .unknown
+    let accTy := inferStepAccTy l.step
     if l.loopIdx < loopAccTys.size then
       loopAccTys := loopAccTys.set! l.loopIdx (TyDesc.merge loopAccTys[l.loopIdx]! accTy)
   -- Iterate fixed-point propagation
@@ -320,6 +338,7 @@ private def inferPlanTypes (plan : CompiledPlan) (startTySrc : String) :
       ntTys := ntTys.set! nt.ntIdx curNtTy
     -- Propagate through loops too
     for l in plan.loops do
+      let mut curElemTy := loopElemTys[l.loopIdx]!
       for prod in l.prods do
         let mut curTy := inferPayloadTy prod.payload
         for step in prod.seq do
@@ -332,7 +351,9 @@ private def inferPlanTypes (plan : CompiledPlan) (startTySrc : String) :
             let mTy := TyDesc.merge curTy loopAccTys[lid]!
             curTy := mTy
             loopAccTys := loopAccTys.set! lid mTy
-  return (ntTys, loopAccTys)
+        curElemTy := TyDesc.merge curElemTy curTy
+      loopElemTys := loopElemTys.set! l.loopIdx curElemTy
+  return (ntTys, loopAccTys, loopElemTys)
 
 -- ---------------------------------------------------------------------------
 -- 4. Memoized Brzozowski DFA Construction
@@ -762,13 +783,17 @@ private def renderNTFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
 
 /-- Render a single known production/skip/exit action for a Loop directly (used for inlining). -/
 private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
-    (l : PlanLoop) (hasInlineSkip : Bool)
+    (l : PlanLoop) (elemTy : TyDesc) (hasInlineSkip : Bool)
     (kind : Option AcceptKind) (startVar endVar : String) (indent : String)
     (preValVar : Option String := none) : String :=
   let rec emitLoopSeq (steps : List PlanStep) (vVar pVar : String) (ind : String) (k : Nat) : String :=
     match steps with
     | [] =>
-      let nextAcc := l.step.applySrc s!"(acc, {vVar})"
+      let elemArg :=
+        match elemTy with
+        | .sum _ _ => s!"({vVar} : {elemTy.render})"
+        | _ => vVar
+      let nextAcc := l.step.applySrc s!"(acc, {elemArg})"
       s!"{ind}loop_{l.loopIdx} bs len hlen {pVar} ({nextAcc})\n"
     | step :: rest =>
       match step with
@@ -835,7 +860,7 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
 
 /-- Render the `finish` dispatcher for a Loop (tail-calls `loop_lid` with updated accumulator!). -/
 private def renderLoopFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
-    (l : PlanLoop) (hasInlineSkip : Bool)
+    (l : PlanLoop) (elemTy : TyDesc) (hasInlineSkip : Bool)
     (kindVar startVar endVar : String) (indent : String) : String :=
   let skipBranch :=
     if hasInlineSkip then ""
@@ -845,7 +870,7 @@ private def renderLoopFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
     let mut i := 0
     for _ in l.prods do
       let code := i + 3
-      let body := renderLoopAction plan ntTys skipFB l hasInlineSkip (some (.prod i)) startVar endVar (indent ++ "  ")
+      let body := renderLoopAction plan ntTys skipFB l elemTy hasInlineSkip (some (.prod i)) startVar endVar (indent ++ "  ")
       accStr := accStr ++ s!"{indent}| {code} =>\n{body}"
       i := i + 1
     return accStr
@@ -1222,7 +1247,7 @@ private def renderUnitDFA
 /-- Generate the complete Lean 4 command source for `compile_parser <fnName> (<lex>, <gram>)`. -/
 def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
     (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false) : String × Nat :=
-  let (ntTys, loopAccTys) := inferPlanTypes plan startTySrc
+  let (ntTys, loopAccTys, loopElemTys) := inferPlanTypes plan startTySrc
   let nsName := s!"LaspGen_{fnName}"
   let skipFB := firstBytes plan.skipRegex
   -- Compute reachable NTs and Loops from `plan.startNT` to avoid emitting dead states
@@ -1314,9 +1339,10 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       totalStates := totalStates + dfa.states.size
       let accTyStr := loopAccTys[l.loopIdx]!.render
       let retTyStr := s!"Lasp.Runtime.ParseRes ({accTyStr})"
+      let elemTy := loopElemTys[l.loopIdx]!
       let loopSrc ← renderUnitDFA s!"loop_{l.loopIdx}" s!" (acc : {accTyStr})" " acc" retTyStr l.prods dfa
-        (renderLoopFinish plan ntTys skipFB l canFactorSkip)
-        (fun k s e ind pre => renderLoopAction plan ntTys skipFB l canFactorSkip k s e ind pre)
+        (renderLoopFinish plan ntTys skipFB l elemTy canFactorSkip)
+        (fun k s e ind pre => renderLoopAction plan ntTys skipFB l elemTy canFactorSkip k s e ind pre)
         canFactorSkip
       mutualBody := mutualBody ++ loopSrc
     return (mutualBody, totalStates)
@@ -1337,7 +1363,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
         s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
         s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
         s!"  | Except.ok cl =>\n" ++
-        s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
+        s!"    match Lasp.Typecheck.typecheck (Lasp.Rewrite.rewrite (Lasp.Hoas.toGrammar ({gramTermSrc}))) with\n" ++
         s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
         s!"    | Except.ok cg =>\n" ++
         s!"      match Lasp.Fusion.interpFusedPrefix (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs startPos.toNat with\n" ++
@@ -1363,7 +1389,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
         s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
         s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
         s!"  | Except.ok cl =>\n" ++
-        s!"    match Lasp.Typecheck.typecheck (Lasp.Hoas.toGrammar ({gramTermSrc})) with\n" ++
+        s!"    match Lasp.Typecheck.typecheck (Lasp.Rewrite.rewrite (Lasp.Hoas.toGrammar ({gramTermSrc}))) with\n" ++
         s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
         s!"    | Except.ok cg =>\n" ++
         s!"      Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs\n\n"

@@ -24,6 +24,9 @@ inductive ActExpr where
   | fst
   | snd
   | app
+  | inl
+  | inr
+  | casePair (f g : ActExpr)
   | raw (src : String) (usesArg : Bool := true) (domTy : String := "") (codTy : String := "")
   deriving Repr, BEq, Inhabited
 
@@ -40,6 +43,9 @@ def usesArg : ActExpr → Bool
   | .fst => true
   | .snd => true
   | .app => true
+  | .inl => true
+  | .inr => true
+  | .casePair _ _ => true
   | .raw _ u _ _ => u
 
 /-- Smart composition that fuses identities, constants, and dead projections. -/
@@ -66,6 +72,10 @@ partial def applySrc (e : ActExpr) (arg : String) : String :=
   | .fst => s!"({arg}).1"
   | .snd => s!"({arg}).2"
   | .app => s!"(({arg}).1 ({arg}).2)"
+  | .inl => s!"Sum.inl ({arg})"
+  | .inr => s!"Sum.inr ({arg})"
+  | .casePair f g =>
+    s!"(match ({arg}) with | (_lp_a, Sum.inl _lp_x) => {applySrc f "(_lp_a, _lp_x)"} | (_lp_a, Sum.inr _lp_y) => {applySrc g "(_lp_a, _lp_y)"})"
   | .raw s _ domTy codTy =>
     let fnSrc :=
       if !domTy.isEmpty && !codTy.isEmpty then s!"(({s}) : ({domTy}) → ({codTy}))"
@@ -83,6 +93,9 @@ class Action (arr : Type → Type → Type) where
   actPair  : arr α β → arr α γ → arr α (β × γ)
   actFst   : arr (α × β) α
   actSnd   : arr (α × β) β
+  actInl   : arr α (α ⊕ β)
+  actInr   : arr β (α ⊕ β)
+  actCasePair : arr (α × β) δ → arr (α × γ) δ → arr (α × (β ⊕ γ)) δ
   actUsesArg : arr α β → Bool := fun _ => true
 
 /-- Plain Lean functions form the canonical `Action` instance (used for formal proofs). -/
@@ -94,6 +107,11 @@ instance : Action (fun α β => α → β) where
   actPair f g x := (f x, g x)
   actFst := Prod.fst
   actSnd := Prod.snd
+  actInl := Sum.inl
+  actInr := Sum.inr
+  actCasePair f g := fun
+    | (a, .inl x) => f (a, x)
+    | (a, .inr y) => g (a, y)
   actUsesArg _ := true
 
 /-- Staged semantic action carrying BOTH a kernel-typechecked function and a
@@ -124,6 +142,11 @@ instance : Action SAct where
   actPair f g := ⟨fun x => (f.fn x, g.fn x), .pair f.expr g.expr⟩
   actFst := ⟨Prod.fst, .fst⟩
   actSnd := ⟨Prod.snd, .snd⟩
+  actInl := ⟨Sum.inl, .inl⟩
+  actInr := ⟨Sum.inr, .inr⟩
+  actCasePair f g :=
+    ⟨fun | (a, .inl x) => f.fn (a, x) | (a, .inr y) => g.fn (a, y),
+     .casePair f.expr g.expr⟩
   actUsesArg a := a.expr.usesArg
 
 -- ---------------------------------------------------------------------------

@@ -75,9 +75,15 @@ def isEmptyType (t : Tp Tok) : Bool :=
 def makeGuarded (t : Tp Tok) : Tp Tok :=
   { t with guarded := true }
 
-/-- Separability predicate: is `L1 · L2` unambiguous without backtracking? -/
+/-- Loop separability predicate: is `L1 · L2` unambiguous with a non-nullable left operand
+    (required for Kleene-star / `foldL` / `foldL1` bodies so loops always make progress)? -/
 def separable (t1 t2 : Tp Tok) : Bool :=
   TokSet.disjoint t1.flast t2.first && !t1.nullable
+
+/-- Full LL(1) sequence separability: is `L1 · L2` unambiguous with 1-token lookahead,
+    allowing a nullable left operand `L1` whenever `FIRST(L1) ∩ FIRST(L2) = ∅`? -/
+def seqSeparable (t1 t2 : Tp Tok) : Bool :=
+  TokSet.disjoint t1.flast t2.first && (!t1.nullable || TokSet.disjoint t1.first t2.first)
 
 /-- Apartness predicate: is `L1 ∨ L2` unambiguous with 1-token lookahead? -/
 def apart (t1 t2 : Tp Tok) : Bool :=
@@ -92,9 +98,12 @@ def tEps : Tp Tok :=
 def tTok (c : Tok) : Tp Tok :=
   { nullable := false, first := [c], flast := [], guarded := true }
 
-/-- Bottom element of the type lattice for fixed-point iteration (`guarded := false`). -/
+/-- Bottom element of the type lattice for fixed-point iteration.
+    Note: `guarded` is ordered antithetically (`true ⊑ false`, i.e. `unguarded := !guarded`
+    grows monotonically from `false` to `true`) so that `tConcat` remains monotone in `TpLe4`
+    even when `t1.nullable` flips from `false` to `true` under full LL(1) sequencing. -/
 def tMin : Tp Tok :=
-  { nullable := false, first := [], flast := [], guarded := false }
+  { nullable := false, first := [], flast := [], guarded := true }
 
 /-- Disjunction type (assumes `apart t1 t2`). -/
 def tDisj (t1 t2 : Tp Tok) : Tp Tok :=
@@ -103,9 +112,9 @@ def tDisj (t1 t2 : Tp Tok) : Tp Tok :=
     flast    := TokSet.union t1.flast t2.flast
     guarded  := t1.guarded && t2.guarded }
 
-/-- Concatenation type (assumes `separable t1 t2`).
-    Preserves `t1.guarded` even when either side is empty so unguarded
-    left-recursive expressions like `fix (fun p => p *> bot)` cannot bypass checks. -/
+/-- Concatenation type (assumes `seqSeparable t1 t2`).
+    Preserves `t1.guarded` when either side is empty; when non-empty and `t1` is nullable,
+    requires `t2` to be guarded as well because `t1` may consume zero tokens before entering `t2`. -/
 def tConcat (t1 t2 : Tp Tok) : Tp Tok :=
   if isEmptyType t1 || isEmptyType t2 then
     { tBot with guarded := t1.guarded }
@@ -113,7 +122,7 @@ def tConcat (t1 t2 : Tp Tok) : Tp Tok :=
     { nullable := t1.nullable && t2.nullable
       first    := TokSet.union t1.first (if t1.nullable then t2.first else [])
       flast    := TokSet.union t2.flast (if t2.nullable then TokSet.union t2.first t1.flast else [])
-      guarded  := t1.guarded }
+      guarded  := t1.guarded && (!t1.nullable || t2.guarded) }
 
 /-- Kleene star / `FoldL` type (assumes `separable t (tStar t)`). -/
 def tStar (t : Tp Tok) : Tp Tok :=

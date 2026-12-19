@@ -743,33 +743,39 @@ private theorem hasType_sound_with {arr : Type → Type → Type}
   | _, _, _, _, _, _, hEnv, .map hSub => by
     have h := hasType_sound_with hFixSat hEnv hSub
     exact h
-  | _, _, _, _, _, _, hEnv, .seq (tp1 := tp1) (tp2 := tp2) h1 h2 hSep => by
+  | _, _, _, _, _, _, hEnv, .seq (tp1 := tp1) (tp2 := tp2) h1 h2 _ => by
     have hs1 := hasType_sound_with hFixSat hEnv h1
     have hs2 := hasType_sound_with hFixSat hEnv h2
-    have hNotNull1 := Tp.separable_not_left_nullable hSep
+    have hNonEmptyOf : ∀ {L : TokLang Tok} {tp : Tp Tok} {w : List Tok},
+        LangSatisfies L tp → L w → Tp.isEmptyType tp = false := by
+      intro L tp w hs hm
+      cases he : Tp.isEmptyType tp with
+      | false => rfl
+      | true =>
+        cases w with
+        | nil => have hN := (Tp.isEmptyType_sound he).1; rw [hs.1 hm] at hN; cases hN
+        | cons c cs => have hF := (Tp.isEmptyType_sound he).2 c; rw [hs.2 c cs hm] at hF; cases hF
     refine ⟨?_, ?_⟩
-    · rintro ⟨w1, w2, hNil, hm1, _⟩
-      have ⟨hw1, _⟩ := List.append_eq_nil_iff.mp hNil.symm
-      subst hw1; have ht := hs1.1 hm1; rw [hNotNull1] at ht; contradiction
+    · rintro ⟨w1, w2, hNil, hm1, hm2⟩
+      have ⟨hw1, hw2⟩ := List.append_eq_nil_iff.mp hNil.symm
+      subst hw1; subst hw2
+      have hN1 := hs1.1 hm1
+      have hN2 := hs2.1 hm2
+      simp [Tp.tConcat, hNonEmptyOf hs1 hm1, hNonEmptyOf hs2 hm2, hN1, hN2]
     · rintro t rest ⟨w1, w2, hEq, hm1, hm2⟩
+      have hNe1 := hNonEmptyOf hs1 hm1
+      have hNe2 := hNonEmptyOf hs2 hm2
       cases w1 with
-      | nil => have ht := hs1.1 hm1; rw [hNotNull1] at ht; contradiction
+      | nil =>
+        simp only [List.nil_append] at hEq; subst hEq
+        have hN1 := hs1.1 hm1
+        have hMem2 := hs2.2 t rest hm2
+        simp [Tp.tConcat, hNe1, hNe2, hN1, TokSet.mem_union, hMem2]
       | cons b bs =>
         simp only [List.cons_append] at hEq
         injection hEq with hb _; subst hb
         have hMem1 := hs1.2 t bs hm1
-        have hNotEmpty1 : Tp.isEmptyType tp1 = false := by
-          cases he : Tp.isEmptyType tp1 with
-          | false => rfl
-          | true => have hF := (Tp.isEmptyType_sound he).2 t; rw [hMem1] at hF; contradiction
-        have hNotEmpty2 : Tp.isEmptyType tp2 = false := by
-          cases he : Tp.isEmptyType tp2 with
-          | false => rfl
-          | true =>
-            cases w2 with
-            | nil => have hN := (Tp.isEmptyType_sound he).1; have hN2 := hs2.1 hm2; rw [hN] at hN2; contradiction
-            | cons c cs => have hF := (Tp.isEmptyType_sound he).2 c; have hF2 := hs2.2 c cs hm2; rw [hF] at hF2; contradiction
-        simp [Tp.tConcat, hNotEmpty1, hNotEmpty2, TokSet.mem_union, hMem1]
+        simp [Tp.tConcat, hNe1, hNe2, TokSet.mem_union, hMem1]
   | _, _, _, _, _, _, hEnv, .alt h1 h2 _ => by
     have hs1 := hasType_sound_with hFixSat hEnv h1
     have hs2 := hasType_sound_with hFixSat hEnv h2

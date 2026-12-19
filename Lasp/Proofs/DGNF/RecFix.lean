@@ -109,19 +109,13 @@ theorem allocPlaceholders_old_nt_iff (st : OpenState arr Tok Payload) :
       (Φ'.pullback (DGNFNorm.allocPlaceholders s1.st rest).ren) nid w
     exact h1.trans h2
 
--- `allocPh` / `allocNull` predicates for `allocPlaceholders`
+-- `allocPh` predicate for `allocPlaceholders`
 
 def allocPh (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     (recs : List Type) → NTPred (DGNFNorm.allocPlaceholders st recs).st.ntSig
   | [] => ph
   | α :: rest =>
     allocPh (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st (ph.weaken true) rest
-
-def allocNull (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig) :
-    {recs : List Type} → CtxTp Tok recs → NTPred (DGNFNorm.allocPlaceholders st recs).st.ntSig
-  | [], .nil => nl
-  | α :: _, .cons tp tps =>
-    allocNull (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st (nl.weaken tp.nullable) tps
 
 theorem allocPh_ren (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     (recs : List Type) → {r : Type} → (nid : Idx st.ntSig r) →
@@ -131,15 +125,6 @@ theorem allocPh_ren (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     simp only [allocPh, DGNFNorm.allocPlaceholders, Ren.comp]
     exact allocPh_ren (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st
       (ph.weaken true) rest (.there nid)
-
-theorem allocNull_ren (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig) :
-    {recs : List Type} → (tps : CtxTp Tok recs) → {r : Type} → (nid : Idx st.ntSig r) →
-    (allocNull st nl tps).get ((DGNFNorm.allocPlaceholders st recs).ren nid) = nl.get nid
-  | [], .nil, _, _ => rfl
-  | α :: _, .cons tp tps, _, nid => by
-    simp only [allocNull, DGNFNorm.allocPlaceholders, Ren.comp]
-    exact allocNull_ren (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st
-      (nl.weaken tp.nullable) tps (.there nid)
 
 theorem allocPh_val (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     (recs : List Type) → {α : Type} → (i : Idx recs α) →
@@ -152,19 +137,6 @@ theorem allocPh_val (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     simp only [allocPh, DGNFNorm.allocPlaceholders, lookup_there]
     exact allocPh_val (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st
       (ph.weaken true) rest i'
-
-theorem allocNull_val (st : OpenState arr Tok Payload) (nl : NTPred st.ntSig) :
-    {recs : List Type} → (tps : CtxTp Tok recs) → {α : Type} → (i : Idx recs α) →
-    (allocNull st nl tps).get (HList.lookup i (DGNFNorm.allocPlaceholders st recs).val) =
-    (CtxTp.lookup i tps).nullable
-  | α :: _, .cons tp tps, _, .here => by
-    simp only [allocNull, DGNFNorm.allocPlaceholders, lookup_here, CtxTp.lookup]
-    exact allocNull_ren (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st
-      (nl.weaken tp.nullable) tps .here
-  | α :: _, .cons tp tps, _, .there i' => by
-    simp only [allocNull, DGNFNorm.allocPlaceholders, lookup_there, CtxTp.lookup]
-    exact allocNull_val (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st
-      (nl.weaken tp.nullable) tps i'
 
 theorem allocPh_fresh (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
     (recs : List Type) → {r : Type} → (nid : Idx (DGNFNorm.allocPlaceholders st recs).st.ntSig r) →
@@ -183,16 +155,16 @@ theorem allocPh_fresh (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig) :
       | there old0 => exact .inr ⟨old0, hEq⟩
 
 theorem allocPlaceholders_stateInv [Action arr]
-    {st : OpenState arr Tok Payload} {ph nl : NTPred st.ntSig}
-    (hSt : StateInv st ph nl) :
-    {recs : List Type} → (tps : CtxTp Tok recs) →
-    StateInv (DGNFNorm.allocPlaceholders st recs).st (allocPh st ph recs) (allocNull st nl tps)
-  | [], .nil => hSt
-  | α :: _, .cons tp tps => by
-    simp only [DGNFNorm.allocPlaceholders, allocPh, allocNull]
-    have hStep := freshNT_stateInv st ph nl hSt (OpenNTDef.empty (r := α)) true tp.nullable
-      (fun _ => rfl) (fun _ => rfl) (fun _ hM => by cases hM) (fun _ hM => by cases hM)
-    exact allocPlaceholders_stateInv hStep tps
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
+    (hSt : StateInv st ph) :
+    (recs : List Type) →
+    StateInv (DGNFNorm.allocPlaceholders st recs).st (allocPh st ph recs)
+  | [] => hSt
+  | α :: rest => by
+    simp only [DGNFNorm.allocPlaceholders, allocPh]
+    have hStep := freshNT_stateInv st ph hSt (OpenNTDef.empty (r := α)) true
+      (fun _ => rfl) (fun _ hM => by cases hM)
+    exact allocPlaceholders_stateInv hStep rest
 
 theorem allocPlaceholders_ntVarsEmptyPres
     {st : OpenState arr Tok Payload} :
@@ -207,20 +179,6 @@ theorem allocPlaceholders_ntVarsEmptyPres
     have h1 := freshNT_ntVarsEmpty_pres st (OpenNTDef.empty (r := α)) nid hE
     exact allocPlaceholders_ntVarsEmptyPres
       (st := (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st) rest (.there nid) h1
-
-theorem allocPlaceholders_ntNullPres [Action arr]
-    {st : OpenState arr Tok Payload} {nl : NTPred st.ntSig} :
-    {recs : List Type} → (tps : CtxTp Tok recs) →
-    {r : Type} → (nid : Idx st.ntSig r) → (b : Bool) →
-    NTNullBound st nl nid b →
-    NTNullBound (DGNFNorm.allocPlaceholders st recs).st
-      (allocNull st nl tps) ((DGNFNorm.allocPlaceholders st recs).ren nid) b
-  | [], .nil, _, _, _, hB => hB
-  | α :: _, .cons tp tps, _, nid, b, hB => by
-    simp only [DGNFNorm.allocPlaceholders, allocNull, Ren.comp]
-    have h1 := freshNT_ntNullBound_pres st nl (OpenNTDef.empty (r := α)) tp.nullable nid b hB
-    exact allocPlaceholders_ntNullPres (st := (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st)
-      (nl := nl.weaken tp.nullable) tps (.there nid) b h1
 
 -- Lookup theorems for `copyRecDefs`, `copiedState`, and `oracleOverride`
 

@@ -5,15 +5,18 @@ import Lasp.Proofs.DGNF.NormPost
 /-!
 # Lasp.Proofs.DGNF.Validate
 
-Machine-checked formalization of `flap` **Theorem 3.7** (PLDI 2023):
-normalizing any closed, well-typed `CheckedGrammar` produces a valid Deterministic
-Greibach Normal Form (DGNF) grammar satisfying:
-1. **Determinism (`normalize_dgnf_nodup`)**: every nonterminal and loop has pairwise
+Machine-checked formalization of `flap` **Theorem 3.7** (PLDI 2023) and **Lemma 3.4 / Theorem 3.3**
+extended to **full unrestricted LL(1)** (including nullable-left sequencing `seq g1 g2`):
+normalizing any closed, well-typed `CheckedGrammar` produces a valid, placeholder-free
+Deterministic Greibach Normal Form (DGNF) grammar satisfying:
+1. **No leftover placeholders (`norm_no_leftover_vars`)**: every nonterminal and loop has
+   `vars = []` after `DGNFNorm.norm`, justifying the totality of `DGNFNorm.normalize`.
+2. **Determinism (`normalize_dgnf_nodup`)**: every nonterminal and loop has pairwise
    distinct leading terminal tokens (`(d.terms.map (·.tok)).Nodup`).
-2. **Guarded ε-productions (`normalize_dgnf_guarded_eps`)**: in every production
+3. **Guarded ε-productions (`normalize_dgnf_guarded_eps`)**: in every production
    sequence, whenever a nullable nonterminal or loop appears, its `FIRST` set is
    disjoint from the `FIRST` set of the continuation sequence.
-3. **Validator soundness (`normalize_validate_nil`)**:
+4. **Validator soundness (`normalize_validate_nil`)**:
    `DGNF.validate (DGNFNorm.normalize cg) = []`.
 -/
 
@@ -39,13 +42,56 @@ theorem tpEquiv_unmarkGuarded_lookup :
     simp only [ctxTpEq, Bool.and_eq_true] at hEq
     exact tpEquiv_unmarkGuarded_lookup hEq.2 i'
 
-private abbrev tpLe_tConcat_left {p1 p2 q : Tp Tok} (hLe : TpLe p1 p2)
-    (_hSep : Tp.separable p2 q = true) : TpLe (Tp.tConcat p1 q) (Tp.tConcat p2 q) :=
-  tpLe_tConcat hLe (tpLe_refl q)
+/-- Every `.cons nid` in `s` has `minBound ≤ nid.toNat`.
+    For `minBound = k + 1` this is equivalent to `s.consGt k`; for `minBound = 0` it holds trivially. -/
+private def consGe {ns ls : List Type} (minBound : Nat) :
+    {x y : Type} → NTSeq ns ls arr x y → Prop
+  | _, _, .nil => True
+  | _, _, .map _ rest => consGe minBound rest
+  | _, _, .cons nid rest => minBound ≤ nid.toNat ∧ consGe minBound rest
+  | _, _, .loop _ rest => consGe minBound rest
 
-private abbrev tpLe_tConcat_both {p1 p2 q1 q2 : Tp Tok} (hp : TpLe p1 p2) (hq : TpLe q1 q2)
-    (_hSep : Tp.separable p2 q2 = true) : TpLe (Tp.tConcat p1 q1) (Tp.tConcat p2 q2) :=
-  tpLe_tConcat hp hq
+private theorem consGe_zero {ns ls : List Type} :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → consGe 0 s
+  | _, _, .nil => trivial
+  | _, _, .map _ rest => consGe_zero rest
+  | _, _, .cons _ rest => ⟨Nat.zero_le _, consGe_zero rest⟩
+  | _, _, .loop _ rest => consGe_zero rest
+
+private theorem consGe_of_consGt {ns ls : List Type} {k : Nat} :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → s.consGt k → consGe (k + 1) s
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => consGe_of_consGt rest h
+  | _, _, .cons _ rest, h => ⟨h.1, consGe_of_consGt rest h.2⟩
+  | _, _, .loop _ rest, h => consGe_of_consGt rest h
+
+private theorem consGt_of_consGe_succ {ns ls : List Type} {k : Nat} :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → consGe (k + 1) s → s.consGt k
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => consGt_of_consGe_succ rest h
+  | _, _, .cons _ rest, h => ⟨h.1, consGt_of_consGe_succ rest h.2⟩
+  | _, _, .loop _ rest, h => consGt_of_consGe_succ rest h
+
+private theorem consGe_mono {ns ls : List Type} {b1 b2 : Nat} (hle : b1 ≤ b2) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → consGe b2 s → consGe b1 s
+  | _, _, .nil, _ => trivial
+  | _, _, .map _ rest, h => consGe_mono hle rest h
+  | _, _, .cons _ rest, h => ⟨Nat.le_trans hle h.1, consGe_mono hle rest h.2⟩
+  | _, _, .loop _ rest, h => consGe_mono hle rest h
+
+private theorem consGe_append [Action arr] {ns ls : List Type} {b : Nat} :
+    {x y z : Type} → (s1 : NTSeq ns ls arr x y) → (s2 : NTSeq ns ls arr y z) →
+    consGe b s1 → consGe b s2 → consGe b (NTSeq.append s1 s2)
+  | _, _, _, .nil, _, _, h2 => h2
+  | _, _, _, .cons _ rest, s2, h1, h2 => ⟨h1.1, consGe_append rest s2 h1.2 h2⟩
+  | _, _, _, .loop _ rest, s2, h1, h2 => consGe_append rest s2 h1 h2
+  | _, _, _, .map _ .nil, .nil, _, _ => trivial
+  | _, _, _, .map _ .nil, .cons _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .loop _ _, _, h2 => h2
+  | _, _, _, .map _ .nil, .map _ _, _, h2 => h2
+  | _, _, _, .map _ (.cons n rest), s2, h1, h2 => consGe_append (.cons n rest) s2 h1 h2
+  | _, _, _, .map _ (.loop l rest), s2, h1, h2 => consGe_append (.loop l rest) s2 h1 h2
+  | _, _, _, .map _ (.map g rest), s2, h1, h2 => consGe_append (.map g rest) s2 h1 h2
 
 -- ---------------------------------------------------------------------------
 -- 2. Type Maps, `seqValid`, `seqEndTp`, `ProdsWellTyped`, `StateTyped`
@@ -65,7 +111,9 @@ abbrev LoopTypeMap.weaken {loopSig : List Type} {acc : Type}
     (m : LoopTypeMap Tok loopSig) (t : Tp Tok) : LoopTypeMap Tok (acc :: loopSig) :=
   SigMap.cons t m
 
-/-- Every step in an `NTSeq` is non-empty and separable from the accumulated prefix type. -/
+/-- Every step in an `NTSeq` is non-empty and LL(1)-separable from the accumulated prefix type:
+    `.cons` uses full LL(1) `Tp.seqSeparable` (allowing nullable prefix when `FIRST` sets are
+    disjoint), while `.loop` retains `Tp.separable` (prefix must be non-nullable). -/
 def seqValid {ntSig loopSig : List Type}
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig) :
     Tp Tok → {x y : Type} → NTSeq ntSig loopSig arr x y → Prop
@@ -73,7 +121,7 @@ def seqValid {ntSig loopSig : List Type}
   | p, _, _, .map _ rest => seqValid ntT lpT p rest
   | p, _, _, .cons nid rest =>
       Tp.isEmptyType (ntT.get nid) = false ∧
-      Tp.separable p (ntT.get nid) = true ∧
+      Tp.seqSeparable p (ntT.get nid) = true ∧
       seqValid ntT lpT (Tp.tConcat p (ntT.get nid)) rest
   | p, _, _, .loop lid rest =>
       Tp.separable p (Tp.tStar (lpT.get lid)) = true ∧
@@ -97,14 +145,14 @@ theorem seqValid_of_le {ntSig loopSig : List Type}
   | _, _, .map _ rest, _, _, hLe, hV => seqValid_of_le ntT lpT rest hLe hV
   | _, _, .cons nid rest, _, _, hLe, hV => by
     rcases hV with ⟨hNe, hSep, hRest⟩
-    have hSep1 := tpLe_separable_left hLe hSep
-    have hSub := tpLe_tConcat_left hLe hSep
+    have hSep1 := tpLe_seqSeparable_left hLe hSep
+    have hSub := tpLe_tConcat hLe (tpLe_refl (ntT.get nid))
     have ⟨hV1, hEnd⟩ := seqValid_of_le ntT lpT rest hSub hRest
     exact ⟨⟨hNe, hSep1, hV1⟩, hEnd⟩
   | _, _, .loop lid rest, _, _, hLe, hV => by
     rcases hV with ⟨hSep, hRest⟩
     have hSep1 := tpLe_separable_left hLe hSep
-    have hSub := tpLe_tConcat_left hLe hSep
+    have hSub := tpLe_tConcat hLe (tpLe_refl (Tp.tStar (lpT.get lid)))
     have ⟨hV1, hEnd⟩ := seqValid_of_le ntT lpT rest hSub hRest
     exact ⟨⟨hSep1, hV1⟩, hEnd⟩
 
@@ -150,11 +198,10 @@ theorem seqValid_rename {s1 s2 l1 l2 : List Type}
     rcases hV with ⟨hNe, hSep, hR⟩
     have hNe2 : Tp.isEmptyType (ntT2.get (rN nid)) = false :=
       tpLe_not_isEmpty_of_left (hN nid).2 hNe
-    have hSep2 : Tp.separable _ (ntT2.get (rN nid)) = true :=
-      tpLe_separable_left hP.1 (tpLe_separable_right (hN nid).1 hSep)
+    have hSep2 : Tp.seqSeparable _ (ntT2.get (rN nid)) = true :=
+      tpLe_seqSeparable_left hP.1 (tpLe_seqSeparable_right (hN nid).1 hSep)
     have hP' : TpEquiv (Tp.tConcat _ (ntT2.get (rN nid))) (Tp.tConcat _ (ntT1.get nid)) :=
-      ⟨tpLe_tConcat_both hP.1 (hN nid).1 hSep,
-       tpLe_tConcat_both hP.2 (hN nid).2 hSep2⟩
+      ⟨tpLe_tConcat hP.1 (hN nid).1, tpLe_tConcat hP.2 (hN nid).2⟩
     have ⟨hV2, hE2⟩ := seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL rest hP' hR
     exact ⟨⟨hNe2, hSep2, hV2⟩, hE2⟩
   | _, _, .loop lid rest, _, _, hP, hV => by
@@ -164,8 +211,7 @@ theorem seqValid_rename {s1 s2 l1 l2 : List Type}
       tpLe_separable_left hP.1 (tpLe_separable_right hStar.1 hSep)
     have hP' : TpEquiv (Tp.tConcat _ (Tp.tStar (lpT2.get (rL lid))))
                        (Tp.tConcat _ (Tp.tStar (lpT1.get lid))) :=
-      ⟨tpLe_tConcat_both hP.1 hStar.1 hSep,
-       tpLe_tConcat_both hP.2 hStar.2 hSep2⟩
+      ⟨tpLe_tConcat hP.1 hStar.1, tpLe_tConcat hP.2 hStar.2⟩
     have ⟨hV2, hE2⟩ := seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL rest hP' hR
     exact ⟨⟨hSep2, hV2⟩, hE2⟩
 
@@ -184,7 +230,115 @@ theorem seqEndTp_first_sub {ntSig loopSig : List Type}
     have hEs : Tp.isEmptyType (Tp.tStar (lpT.get lid)) = false := by simp [Tp.isEmptyType, Tp.tStar]
     exact seqEndTp_first_sub ntT lpT rest hR (mem_first_tConcat ht hEs)
 
-/-- Well-typedness & pairwise head-token disjointness of a production list `(terms, vars)`. -/
+/-- When prefix `p` is non-nullable, appending any valid `NTSeq` keeps `nullable = false`
+    and preserves `first` membership identically. -/
+theorem seqEndTp_not_null_first {ntSig loopSig : List Type}
+    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig) :
+    {x y : Type} → (s : NTSeq ntSig loopSig arr x y) →
+    ∀ {p : Tp Tok}, p.nullable = false → seqValid ntT lpT p s →
+    (seqEndTp ntT lpT p s).nullable = false ∧
+    ∀ t, TokSet.mem t (seqEndTp ntT lpT p s).first = TokSet.mem t p.first
+  | _, _, .nil, _, hN, _ => ⟨hN, fun _ => rfl⟩
+  | _, _, .map _ rest, _, hN, hV => seqEndTp_not_null_first ntT lpT rest hN hV
+  | _, _, .cons nid rest, p, hN, hV => by
+    rcases hV with ⟨hNe, _, hR⟩
+    have hC_null : (Tp.tConcat p (ntT.get nid)).nullable = false := by
+      unfold Tp.tConcat
+      cases hEp : Tp.isEmptyType p <;> simp [Tp.tBot, hNe, hN]
+    have hC_first : ∀ t, TokSet.mem t (Tp.tConcat p (ntT.get nid)).first = TokSet.mem t p.first := by
+      intro t
+      unfold Tp.tConcat
+      cases hEp : Tp.isEmptyType p with
+      | true =>
+        rcases Tp.isEmptyType_iff.mp hEp with ⟨_, hPF, _⟩
+        simp [Tp.tBot, hPF]
+      | false =>
+        simp [hNe, hN]
+    have ⟨hRN, hRF⟩ := seqEndTp_not_null_first ntT lpT rest hC_null hR
+    exact ⟨hRN, fun t => (hRF t).trans (hC_first t)⟩
+  | _, _, .loop lid rest, p, hN, hV => by
+    rcases hV with ⟨_, hR⟩
+    have hEs : Tp.isEmptyType (Tp.tStar (lpT.get lid)) = false := by simp [Tp.isEmptyType, Tp.tStar]
+    have hC_null : (Tp.tConcat p (Tp.tStar (lpT.get lid))).nullable = false := by
+      unfold Tp.tConcat
+      cases hEp : Tp.isEmptyType p <;> simp [Tp.tBot, hEs, hN]
+    have hC_first : ∀ t, TokSet.mem t (Tp.tConcat p (Tp.tStar (lpT.get lid))).first = TokSet.mem t p.first := by
+      intro t
+      unfold Tp.tConcat
+      cases hEp : Tp.isEmptyType p with
+      | true =>
+        rcases Tp.isEmptyType_iff.mp hEp with ⟨_, hPF, _⟩
+        simp [Tp.tBot, hPF]
+      | false =>
+        simp [hEs, hN]
+    have ⟨hRN, hRF⟩ := seqEndTp_not_null_first ntT lpT rest hC_null hR
+    exact ⟨hRN, fun t => (hRF t).trans (hC_first t)⟩
+
+theorem seqEndTp_null_imp {ntSig loopSig : List Type}
+    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
+    {x y : Type} (s : NTSeq ntSig loopSig arr x y) {p : Tp Tok}
+    (hV : seqValid ntT lpT p s) (hN : (seqEndTp ntT lpT p s).nullable = true) :
+    p.nullable = true := by
+  cases hp : p.nullable with
+  | true => rfl
+  | false =>
+    rw [(seqEndTp_not_null_first ntT lpT s hp hV).1] at hN; cases hN
+
+/-- Any new head token contributed by a valid suffix `s` (i.e. in `(seqEndTp p1 s).first`
+    but not in `p1.first`) requires `p1.nullable = true` and is disjoint from `p2.first`
+    for any upper bound `p2 ≥ p1` on which `s` is valid. -/
+theorem seqEndTp_first_of_le_disj {ntSig loopSig : List Type}
+    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig) :
+    {x y : Type} → (s : NTSeq ntSig loopSig arr x y) →
+    ∀ {p1 p2 : Tp Tok} {t : Tok}, TpLe p1 p2 → seqValid ntT lpT p2 s →
+    TokSet.mem t (seqEndTp ntT lpT p1 s).first = true →
+    TokSet.mem t p1.first = false →
+    p1.nullable = true ∧ TokSet.mem t p2.first = false
+  | _, _, .nil, _, _, _, _, _, ht, hNot => by simp only [seqEndTp] at ht; rw [hNot] at ht; cases ht
+  | _, _, .map _ rest, _, _, _, hLe, hV2, ht, hNot =>
+    seqEndTp_first_of_le_disj ntT lpT rest hLe hV2 ht hNot
+  | _, _, .cons nid rest, p1, p2, t, hLe, hV2, ht, hNot => by
+    have hV1 := (seqValid_of_le ntT lpT (.cons nid rest) hLe hV2).1
+    have hN1 : p1.nullable = true := by
+      cases hp : p1.nullable with
+      | true => rfl
+      | false =>
+        have hEq := (seqEndTp_not_null_first ntT lpT (.cons nid rest) hp hV1).2 t
+        rw [hEq, hNot] at ht; cases ht
+    have hN2 : p2.nullable = true := hLe.null hN1
+    rcases hV2 with ⟨hNe, hSep2, hRest2⟩
+    have hDisj2 := Tp.seqSeparable_disjoint_first_of_nullable hSep2 hN2
+    refine ⟨hN1, ?_⟩
+    cases hM1' : TokSet.mem t (Tp.tConcat p1 (ntT.get nid)).first with
+    | true =>
+      have hEp1 : Tp.isEmptyType p1 = false := by simp [Tp.isEmptyType, hN1]
+      simp only [Tp.tConcat, hEp1, hNe, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
+        hN1, TokSet.mem_union, Bool.or_eq_true] at hM1'
+      rcases hM1' with hIn1 | hInQ
+      · rw [hNot] at hIn1; cases hIn1
+      · cases hM2 : TokSet.mem t p2.first with
+        | false => rfl
+        | true => exact False.elim (hDisj2 t ⟨hM2, hInQ⟩)
+    | false =>
+      have hLe' := tpLe_tConcat hLe (tpLe_refl (ntT.get nid))
+      have ⟨_, hNot2'⟩ := seqEndTp_first_of_le_disj ntT lpT rest hLe' hRest2 ht hM1'
+      cases hM2 : TokSet.mem t p2.first with
+      | false => rfl
+      | true =>
+        rw [mem_first_tConcat hM2 hNe] at hNot2'; cases hNot2'
+  | _, _, .loop lid rest, p1, p2, t, hLe, hV2, ht, hNot => by
+    rcases hV2 with ⟨hSep2, _⟩
+    have hN2 : p2.nullable = false := Tp.separable_not_left_nullable hSep2
+    have hN1 : p1.nullable = false := by
+      cases hp : p1.nullable with
+      | false => rfl
+      | true => rw [hLe.null hp] at hN2; cases hN2
+    have hV1 := (seqValid_of_le ntT lpT (.loop lid rest) hLe ⟨hSep2, ‹_›⟩).1
+    have hEq := (seqEndTp_not_null_first ntT lpT (.loop lid rest) hN1 hV1).2 t
+    rw [hEq, hNot] at ht; cases ht
+
+/-- Well-typedness, pairwise head-token disjointness (using full `seqEndTp.first` for
+    nullable-left LL(1) `VarProd`s), and at-most-one nullable `VarProd` invariant. -/
 structure ProdsWellTyped {ntSig loopSig : List Type}
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
     {r : Type} (terms : List (TermProd ntSig loopSig arr Tok Payload r))
@@ -197,10 +351,16 @@ structure ProdsWellTyped {ntSig loopSig : List Type}
   varsValid : ∀ vp ∈ vars,
     seqValid ntT lpT (ntT.get vp.varId) vp.seq ∧
     TpLe (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq) bound
-  termsVarsDisj : ∀ tp ∈ terms, ∀ vp ∈ vars, TokSet.mem tp.tok (ntT.get vp.varId).first = false
+  termsVarsDisj : ∀ tp ∈ terms, ∀ vp ∈ vars,
+    TokSet.mem tp.tok (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = false
   varsPairwiseDisj : List.Pairwise
-    (fun vp1 vp2 => ∀ t, TokSet.mem t (ntT.get vp1.varId).first = true →
-                         TokSet.mem t (ntT.get vp2.varId).first = true → False) vars
+    (fun vp1 vp2 => ∀ t,
+      TokSet.mem t (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first = true →
+      TokSet.mem t (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first = true → False) vars
+  varsAtMostOneNull : List.Pairwise
+    (fun vp1 vp2 =>
+      (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).nullable = true →
+      (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).nullable = true → False) vars
 
 theorem prodsWellTyped_term_mem_first {ntSig loopSig : List Type}
     {ntT : NTTypeMap Tok ntSig} {lpT : LoopTypeMap Tok loopSig}
@@ -212,16 +372,15 @@ theorem prodsWellTyped_term_mem_first {ntSig loopSig : List Type}
   have ⟨hV, hLe⟩ := hP.termsValid tp hM
   exact hLe.first tp.tok (seqEndTp_first_sub ntT lpT tp.seq hV (by simp [Tp.tTok, TokSet.mem]))
 
-theorem prodsWellTyped_var_first_sub {ntSig loopSig : List Type}
+theorem prodsWellTyped_var_end_first_sub {ntSig loopSig : List Type}
     {ntT : NTTypeMap Tok ntSig} {lpT : LoopTypeMap Tok loopSig}
     {r : Type} {terms : List (TermProd ntSig loopSig arr Tok Payload r)}
     {vars : List (VarProd ntSig loopSig arr r)} {bound : Tp Tok}
     (hP : ProdsWellTyped ntT lpT terms vars bound)
     {vp : VarProd ntSig loopSig arr r} (hM : vp ∈ vars)
-    {t : Tok} (ht : TokSet.mem t (ntT.get vp.varId).first = true) :
-    TokSet.mem t bound.first = true := by
-  have ⟨hV, hLe⟩ := hP.varsValid vp hM
-  exact hLe.first t (seqEndTp_first_sub ntT lpT vp.seq hV ht)
+    {t : Tok} (ht : TokSet.mem t (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = true) :
+    TokSet.mem t bound.first = true :=
+  (hP.varsValid vp hM).2.first t ht
 
 theorem prodsWellTyped_mono_bound {ntSig loopSig : List Type}
     {ntT : NTTypeMap Tok ntSig} {lpT : LoopTypeMap Tok loopSig}
@@ -233,7 +392,8 @@ theorem prodsWellTyped_mono_bound {ntSig loopSig : List Type}
     termsValid := fun tp hM => ⟨(hP.termsValid tp hM).1, tpLe_trans (hP.termsValid tp hM).2 hLe⟩
     varsValid := fun vp hM => ⟨(hP.varsValid vp hM).1, tpLe_trans (hP.varsValid vp hM).2 hLe⟩
     termsVarsDisj := hP.termsVarsDisj
-    varsPairwiseDisj := hP.varsPairwiseDisj }
+    varsPairwiseDisj := hP.varsPairwiseDisj
+    varsAtMostOneNull := hP.varsAtMostOneNull }
 
 theorem prodsWellTyped_empty {ntSig loopSig : List Type}
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
@@ -243,7 +403,8 @@ theorem prodsWellTyped_empty {ntSig loopSig : List Type}
     termsValid := fun _ h => by cases h
     varsValid := fun _ h => by cases h
     termsVarsDisj := fun _ h => by cases h
-    varsPairwiseDisj := List.Pairwise.nil }
+    varsPairwiseDisj := List.Pairwise.nil
+    varsAtMostOneNull := List.Pairwise.nil }
 
 theorem prodsWellTyped_rename {s1 s2 l1 l2 : List Type}
     (rN : Ren s1 s2) (rL : Ren l1 l2)
@@ -256,7 +417,8 @@ theorem prodsWellTyped_rename {s1 s2 l1 l2 : List Type}
     (hB : TpLe b1 b2) (hP : ProdsWellTyped ntT1 lpT1 terms vars b1) :
     ProdsWellTyped ntT2 lpT2
       (terms.map (TermProd.rename rN rL)) (vars.map (VarProd.rename rN rL)) b2 := by
-  refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_, termsVarsDisj := ?_, varsPairwiseDisj := ?_ }
+  refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_,
+           termsVarsDisj := ?_, varsPairwiseDisj := ?_, varsAtMostOneNull := ?_ }
   · have hEq : (terms.map (TermProd.rename rN rL)).map (·.tok) = terms.map (·.tok) := by
       rw [List.map_map]; rfl
     rw [hEq]; exact hP.termsNodup
@@ -273,71 +435,159 @@ theorem prodsWellTyped_rename {s1 s2 l1 l2 : List Type}
   · intro tp hMt vp hMv
     rcases List.mem_map.mp hMt with ⟨tp0, hMt0, rfl⟩
     rcases List.mem_map.mp hMv with ⟨vp0, hMv0, rfl⟩
+    have ⟨hV0, _⟩ := hP.varsValid vp0 hMv0
+    have ⟨_, hE1⟩ := seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL vp0.seq (hN vp0.varId) hV0
     dsimp only [TermProd.rename, VarProd.rename]
-    cases h : TokSet.mem tp0.tok (ntT2.get (rN vp0.varId)).first with
+    cases h : TokSet.mem tp0.tok (seqEndTp ntT2 lpT2 (ntT2.get (rN vp0.varId)) (vp0.seq.rename rN rL)).first with
     | false => rfl
     | true =>
-      have h1 := (hN vp0.varId).1.first tp0.tok h
+      have h1 := hE1.1.first tp0.tok h
       rw [hP.termsVarsDisj tp0 hMt0 vp0 hMv0] at h1; cases h1
-  · exact List.pairwise_map.mpr (hP.varsPairwiseDisj.imp fun hDisj t h1 h2 =>
-      hDisj t ((hN _).1.first t h1) ((hN _).1.first t h2))
+  · rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem ?_ hP.varsPairwiseDisj
+    intro vp1 vp2 hM1 hM2 hDisj t h1 h2
+    have hE1 := (seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL vp1.seq (hN vp1.varId) (hP.varsValid vp1 hM1).1).2
+    have hE2 := (seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL vp2.seq (hN vp2.varId) (hP.varsValid vp2 hM2).1).2
+    exact hDisj t (hE1.1.first t h1) (hE2.1.first t h2)
+  · rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem ?_ hP.varsAtMostOneNull
+    intro vp1 vp2 hM1 hM2 hNoBoth h1 h2
+    have hE1 := (seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL vp1.seq (hN vp1.varId) (hP.varsValid vp1 hM1).1).2
+    have hE2 := (seqValid_rename rN rL ntT1 lpT1 ntT2 lpT2 hN hL vp2.seq (hN vp2.varId) (hP.varsValid vp2 hM2).1).2
+    exact hNoBoth (hE1.1.null h1) (hE2.1.null h2)
 
-/-- Well-typedness of every NT and every loop in an `OpenState`. -/
+/-- Well-typedness, placeholder tracking, and DAG ordering of every NT and loop in an `OpenState`. -/
 structure StateTyped (st : OpenState arr Tok Payload)
+    (ph : NTPred st.ntSig)
     (ntT : NTTypeMap Tok st.ntSig) (lpT : LoopTypeMap Tok st.loopSig) : Prop where
   ntsTyped : ∀ {r} (nid : Idx st.ntSig r),
     ((HList.lookup nid st.nts).eps.isSome = true → (ntT.get nid).nullable = true) ∧
+    ((HList.lookup nid st.nts).eps.isSome = true →
+      ∀ vp ∈ (HList.lookup nid st.nts).vars,
+        (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
     ProdsWellTyped ntT lpT (HList.lookup nid st.nts).terms (HList.lookup nid st.nts).vars (ntT.get nid)
   loopsTyped : ∀ {acc} (lid : Idx st.loopSig acc),
     ProdsWellTyped ntT lpT (HList.lookup lid st.loops).terms (HList.lookup lid st.loops).vars (lpT.get lid)
+  ntVarsArePh : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
+    vp ∈ (HList.lookup nid st.nts).vars → ph.get vp.varId = true
+  loopVarsArePh : ∀ {acc} (lid : Idx st.loopSig acc)
+    (vp : VarProd st.ntSig st.loopSig arr (HList.lookup lid st.loops).elem),
+    vp ∈ (HList.lookup lid st.loops).vars → ph.get vp.varId = true
+  ntVarsDag : ∀ {r} (nid : Idx st.ntSig r) (vp : VarProd st.ntSig st.loopSig arr r),
+    vp ∈ (HList.lookup nid st.nts).vars → vp.seq.consGt nid.toNat
 
 theorem freshNT_stateTyped
-    (st : OpenState arr Tok Payload) (ntT : NTTypeMap Tok st.ntSig) (lpT : LoopTypeMap Tok st.loopSig)
-    (hSt : StateTyped st ntT lpT)
-    {α : Type} (defNT : OpenNTDef st.ntSig st.loopSig arr Tok Payload α) (tpNew : Tp Tok)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
+    (ntT : NTTypeMap Tok st.ntSig) (lpT : LoopTypeMap Tok st.loopSig)
+    (hSt : StateTyped st ph ntT lpT)
+    {α : Type} (defNT : OpenNTDef st.ntSig st.loopSig arr Tok Payload α) (vPh : Bool) (tpNew : Tp Tok)
     (hEps : defNT.eps.isSome = true → tpNew.nullable = true)
-    (hProds : ProdsWellTyped ntT lpT defNT.terms defNT.vars tpNew) :
-    StateTyped (DGNFNorm.freshNT st defNT).st (ntT.weaken tpNew) lpT := by
+    (hEpsNoNull : defNT.eps.isSome = true → ∀ vp ∈ defNT.vars,
+      (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false)
+    (hProds : ProdsWellTyped ntT lpT defNT.terms defNT.vars tpNew)
+    (hVarsPh : ∀ vp ∈ defNT.vars, ph.get vp.varId = true) :
+    StateTyped (DGNFNorm.freshNT st defNT).st (ph.weaken vPh) (ntT.weaken tpNew) lpT := by
   have hN : ∀ {r} (nid : Idx st.ntSig r), TpEquiv ((ntT.weaken (α := α) tpNew).get (.there nid)) (ntT.get nid) :=
     fun {_} nid => tpEquiv_refl (ntT.get nid)
   have hL : ∀ {acc} (lid : Idx st.loopSig acc), TpEquiv (lpT.get lid) (lpT.get lid) :=
     fun {_} lid => tpEquiv_refl (lpT.get lid)
-  refine { ntsTyped := ?_, loopsTyped := ?_ }
+  have hEpsNoNullRename : ∀ {r : Type} (d0 : OpenNTDef st.ntSig st.loopSig arr Tok Payload r) (b : Tp Tok),
+      ProdsWellTyped ntT lpT d0.terms d0.vars b →
+      (d0.eps.isSome = true → ∀ vp ∈ d0.vars, (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) →
+      (d0.rename (ntSig' := α :: st.ntSig) Ren.weaken Ren.id).eps.isSome = true →
+      ∀ vp ∈ (d0.rename (ntSig' := α :: st.ntSig) Ren.weaken Ren.id).vars,
+        (seqEndTp (ntT.weaken (α := α) tpNew) lpT ((ntT.weaken tpNew).get vp.varId) vp.seq).nullable = false := by
+    intro r d0 b hP0 hEN0 hE vp hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    have hE1 := (seqValid_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL
+      vp0.seq (hN vp0.varId) (hP0.varsValid vp0 hM0).1).2
+    dsimp only [VarProd.rename]
+    cases hN' : (seqEndTp (ntT.weaken tpNew) lpT ((ntT.weaken tpNew).get (.there vp0.varId))
+        (vp0.seq.rename Ren.weaken Ren.id)).nullable with
+    | false => exact hN'
+    | true =>
+      have h0 := hE1.1.null hN'
+      rw [hEN0 hE vp0 hM0] at h0; cases h0
+  refine { ntsTyped := ?_, loopsTyped := ?_, ntVarsArePh := ?_, loopVarsArePh := ?_, ntVarsDag := ?_ }
   · intro r nid
     cases nid with
     | here =>
-      simp only [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, NTTypeMap.weaken]
-      exact ⟨hEps, prodsWellTyped_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL (tpLe_refl _) hProds⟩
+      simp only [DGNFNorm.freshNT, lookup_here, NTTypeMap.weaken]
+      exact ⟨hEps, hEpsNoNullRename defNT tpNew hProds hEpsNoNull,
+             prodsWellTyped_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL (tpLe_refl _) hProds⟩
     | there nid' =>
-      simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename, NTTypeMap.weaken]
-      exact ⟨(hSt.ntsTyped nid').1,
-             prodsWellTyped_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL (tpLe_refl _) (hSt.ntsTyped nid').2⟩
+      simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, NTTypeMap.weaken]
+      have ⟨hE, hEN, hP⟩ := hSt.ntsTyped nid'
+      exact ⟨hE, hEpsNoNullRename _ _ hP hEN,
+             prodsWellTyped_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL (tpLe_refl _) hP⟩
   · intro acc lid
     have hGo : ∀ (d : OpenLoopDef (α :: st.ntSig) st.loopSig arr Tok Payload acc)
         (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc),
         d = d0.rename Ren.weaken Ren.id →
         ProdsWellTyped ntT lpT d0.terms d0.vars (lpT.get lid) →
         ProdsWellTyped (ntT.weaken tpNew) lpT d.terms d.vars (lpT.get lid) := by
-      intro d d0 hd h0
-      subst hd
+      intro d d0 hd h0; subst hd
       exact prodsWellTyped_rename Ren.weaken Ren.id ntT lpT (ntT.weaken tpNew) lpT hN hL (tpLe_refl _) h0
     exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopsTyped lid)
+  · intro r nid vp hM
+    cases nid with
+    | here =>
+      simp only [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hVarsPh vp0 hM0
+    | there nid' =>
+      simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hSt.ntVarsArePh nid' vp0 hM0
+  · intro acc lid vp hM
+    have hGo : ∀ (d : OpenLoopDef (α :: st.ntSig) st.loopSig arr Tok Payload acc)
+        (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc),
+        d = d0.rename Ren.weaken Ren.id →
+        (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+        ∀ vp' : VarProd (α :: st.ntSig) st.loopSig arr d.elem,
+          vp' ∈ d.vars → (ph.weaken vPh).get vp'.varId = true := by
+      intro d d0 hd h0 vp' hM'; subst hd
+      rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
+      exact h0 vp0 hM0
+    exact hGo _ (HList.lookup lid st.loops) (lookup_hlist_map _ lid st.loops) (hSt.loopVarsArePh lid) vp hM
+  · intro r nid vp hM
+    cases nid with
+    | here =>
+      simp only [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, _, rfl⟩
+      exact NTSeq.consGt_rename_weaken_zero vp0.seq
+    | there nid' =>
+      simp only [DGNFNorm.freshNT, lookup_there, lookup_hlist_map, OpenNTDef.rename] at hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact NTSeq.consGt_rename_weaken nid'.toNat vp0.seq (hSt.ntVarsDag nid' vp0 hM0)
 
 theorem freshLoop_stateTyped
-    (st : OpenState arr Tok Payload) (ntT : NTTypeMap Tok st.ntSig) (lpT : LoopTypeMap Tok st.loopSig)
-    (hSt : StateTyped st ntT lpT)
+    (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
+    (ntT : NTTypeMap Tok st.ntSig) (lpT : LoopTypeMap Tok st.loopSig)
+    (hSt : StateTyped st ph ntT lpT)
     {acc : Type} (defLoop : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc) (tpB : Tp Tok)
-    (hProds : ProdsWellTyped ntT lpT defLoop.terms defLoop.vars tpB) :
-    StateTyped (freshLoopState st defLoop) ntT (lpT.weaken tpB) := by
+    (hProds : ProdsWellTyped ntT lpT defLoop.terms defLoop.vars tpB)
+    (hVarsPh : ∀ vp ∈ defLoop.vars, ph.get vp.varId = true) :
+    StateTyped (freshLoopState st defLoop) ph ntT (lpT.weaken tpB) := by
   have hN : ∀ {r} (nid : Idx st.ntSig r), TpEquiv (ntT.get nid) (ntT.get nid) :=
     fun {_} nid => tpEquiv_refl (ntT.get nid)
   have hL : ∀ {acc'} (lid : Idx st.loopSig acc'), TpEquiv ((lpT.weaken (acc := acc) tpB).get (.there lid)) (lpT.get lid) :=
     fun {_} lid => tpEquiv_refl (lpT.get lid)
-  refine { ntsTyped := ?_, loopsTyped := ?_ }
+  refine { ntsTyped := ?_, loopsTyped := ?_, ntVarsArePh := ?_, loopVarsArePh := ?_, ntVarsDag := ?_ }
   · intro r nid
-    simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename]
-    exact ⟨(hSt.ntsTyped nid).1,
-           prodsWellTyped_rename Ren.id Ren.weaken ntT lpT ntT (lpT.weaken tpB) hN hL (tpLe_refl _) (hSt.ntsTyped nid).2⟩
+    simp only [freshLoopState, lookup_hlist_map]
+    have ⟨hE, hEN, hP⟩ := hSt.ntsTyped nid
+    refine ⟨hE, ?_, prodsWellTyped_rename Ren.id Ren.weaken ntT lpT ntT (lpT.weaken tpB) hN hL (tpLe_refl _) hP⟩
+    intro hEps vp hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    have hE1 := (seqValid_rename Ren.id Ren.weaken ntT lpT ntT (lpT.weaken tpB) hN hL
+      vp0.seq (hN vp0.varId) (hP.varsValid vp0 hM0).1).2
+    dsimp only [VarProd.rename]
+    cases hN' : (seqEndTp ntT (lpT.weaken tpB) (ntT.get vp0.varId) (vp0.seq.rename Ren.id Ren.weaken)).nullable with
+    | false => exact hN'
+    | true =>
+      have h0 := hE1.1.null hN'
+      rw [hEN hEps vp0 hM0] at h0; cases h0
   · intro acc' lid
     cases lid with
     | here =>
@@ -349,13 +599,36 @@ theorem freshLoop_stateTyped
           d = d0.rename Ren.id Ren.weaken →
           ProdsWellTyped ntT lpT d0.terms d0.vars (lpT.get lid') →
           ProdsWellTyped ntT (lpT.weaken tpB) d.terms d.vars (lpT.get lid') := by
-        intro d d0 hd h0
-        subst hd
+        intro d d0 hd h0; subst hd
         exact prodsWellTyped_rename Ren.id Ren.weaken ntT lpT ntT (lpT.weaken tpB) hN hL (tpLe_refl _) h0
       exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopsTyped lid')
+  · intro r nid vp hM
+    simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename] at hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    exact hSt.ntVarsArePh nid vp0 hM0
+  · intro acc' lid vp hM
+    cases lid with
+    | here =>
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      exact hVarsPh vp0 hM0
+    | there lid' =>
+      have hGo : ∀ (d : OpenLoopDef st.ntSig (acc :: st.loopSig) arr Tok Payload acc')
+          (d0 : OpenLoopDef st.ntSig st.loopSig arr Tok Payload acc'),
+          d = d0.rename Ren.id Ren.weaken →
+          (∀ vp0 ∈ d0.vars, ph.get vp0.varId = true) →
+          ∀ vp' : VarProd st.ntSig (acc :: st.loopSig) arr d.elem,
+            vp' ∈ d.vars → ph.get vp'.varId = true := by
+        intro d d0 hd h0 vp' hM'; subst hd
+        rcases List.mem_map.mp hM' with ⟨vp0, hM0, rfl⟩
+        exact h0 vp0 hM0
+      exact hGo _ (HList.lookup lid' st.loops) (lookup_hlist_map _ lid' st.loops) (hSt.loopVarsArePh lid') vp hM
+  · intro r nid vp hM
+    simp only [freshLoopState, lookup_hlist_map, OpenNTDef.rename] at hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    exact NTSeq.consGt_rename_loop Ren.weaken nid.toNat vp0.seq (hSt.ntVarsDag nid vp0 hM0)
 
 -- ---------------------------------------------------------------------------
--- 3. Preservation across `expandVars` and `eliminatePlaceholders`
+-- 3. Appending a Suffix & Merging Disjoint Production Lists
 -- ---------------------------------------------------------------------------
 
 theorem list_nodup_append_of_disj {α : Type} {l1 l2 : List α}
@@ -363,226 +636,741 @@ theorem list_nodup_append_of_disj {α : Type} {l1 l2 : List α}
     (l1 ++ l2).Nodup :=
   List.nodup_append.mpr ⟨h1, h2, fun a ha _ hb hEq => hDisj a ha (hEq ▸ hb)⟩
 
-/-- Helper characterizing `expandVars` on `ProdsWellTyped` when every bound NT has `vars = []`. -/
+/-- Helper: appending a suffix `sfx` to every `TermProd` and `VarProd` of a well-typed NT. -/
+private theorem prodsWellTyped_append_suffix [Action arr]
+    {ntSig loopSig : List Type}
+    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
+    {r r' : Type} {terms : List (TermProd ntSig loopSig arr Tok Payload r)}
+    {vars : List (VarProd ntSig loopSig arr r)} {b1 b2 : Tp Tok}
+    (hP : ProdsWellTyped ntT lpT terms vars b1)
+    (sfx : NTSeq ntSig loopSig arr r r')
+    (hSfxV : seqValid ntT lpT b1 sfx)
+    (hSfxLe : TpLe (seqEndTp ntT lpT b1 sfx) b2) :
+    ProdsWellTyped ntT lpT
+      (terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq sfx⟩)
+      (vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq sfx⟩)
+      b2 := by
+  refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_,
+           termsVarsDisj := ?_, varsPairwiseDisj := ?_, varsAtMostOneNull := ?_ }
+  · have hEq : (terms.map fun tp => (⟨tp.tok, NTSeq.append tp.seq sfx⟩ : TermProd _ _ _ _ _ _)).map (·.tok) =
+        terms.map (·.tok) := by rw [List.map_map]; rfl
+    rw [hEq]; exact hP.termsNodup
+  · intro tp hM
+    rcases List.mem_map.mp hM with ⟨tp0, hM0, rfl⟩
+    have ⟨hV0, hLe0⟩ := hP.termsValid tp0 hM0
+    have ⟨hVS, hLeS⟩ := seqValid_of_le ntT lpT sfx hLe0 hSfxV
+    have ⟨hVA, hEqA⟩ := seqValid_append ntT lpT tp0.seq sfx hV0 hVS
+    exact ⟨hVA, by rw [hEqA]; exact tpLe_trans hLeS hSfxLe⟩
+  · intro vp hM
+    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+    have ⟨hV0, hLe0⟩ := hP.varsValid vp0 hM0
+    have ⟨hVS, hLeS⟩ := seqValid_of_le ntT lpT sfx hLe0 hSfxV
+    have ⟨hVA, hEqA⟩ := seqValid_append ntT lpT vp0.seq sfx hV0 hVS
+    exact ⟨hVA, by rw [hEqA]; exact tpLe_trans hLeS hSfxLe⟩
+  · intro tp hMt vp hMv
+    rcases List.mem_map.mp hMt with ⟨tp0, hMt0, rfl⟩
+    rcases List.mem_map.mp hMv with ⟨vp0, hMv0, rfl⟩
+    have ⟨hV0, hLe0⟩ := hP.varsValid vp0 hMv0
+    have ⟨hVS, _⟩ := seqValid_of_le ntT lpT sfx hLe0 hSfxV
+    have ⟨_, hEqA⟩ := seqValid_append ntT lpT vp0.seq sfx hV0 hVS
+    rw [hEqA]
+    cases hM : TokSet.mem tp0.tok (seqEndTp ntT lpT (seqEndTp ntT lpT (ntT.get vp0.varId) vp0.seq) sfx).first with
+    | false => rfl
+    | true =>
+      have ⟨_, hNotB1⟩ := seqEndTp_first_of_le_disj ntT lpT sfx hLe0 hSfxV hM (hP.termsVarsDisj tp0 hMt0 vp0 hMv0)
+      rw [prodsWellTyped_term_mem_first hP hMt0] at hNotB1; cases hNotB1
+  · rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem ?_ (List.Pairwise.and hP.varsPairwiseDisj hP.varsAtMostOneNull)
+    intro vp1 vp2 hM1 hM2 ⟨hDisj, hNoBoth⟩ t ht1 ht2
+    have ⟨hV1, hLe1⟩ := hP.varsValid vp1 hM1
+    have ⟨hV2, hLe2⟩ := hP.varsValid vp2 hM2
+    have hEq1 := (seqValid_append ntT lpT vp1.seq sfx hV1 (seqValid_of_le ntT lpT sfx hLe1 hSfxV).1).2
+    have hEq2 := (seqValid_append ntT lpT vp2.seq sfx hV2 (seqValid_of_le ntT lpT sfx hLe2 hSfxV).1).2
+    rw [hEq1] at ht1; rw [hEq2] at ht2
+    cases hm1 : TokSet.mem t (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first with
+    | true =>
+      cases hm2 : TokSet.mem t (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+      | true => exact hDisj t hm1 hm2
+      | false =>
+        have ⟨_, hNotB1⟩ := seqEndTp_first_of_le_disj ntT lpT sfx hLe2 hSfxV ht2 hm2
+        rw [hLe1.first t hm1] at hNotB1; cases hNotB1
+    | false =>
+      cases hm2 : TokSet.mem t (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+      | true =>
+        have ⟨_, hNotB1⟩ := seqEndTp_first_of_le_disj ntT lpT sfx hLe1 hSfxV ht1 hm1
+        rw [hLe2.first t hm2] at hNotB1; cases hNotB1
+      | false =>
+        have ⟨hN1, _⟩ := seqEndTp_first_of_le_disj ntT lpT sfx hLe1 hSfxV ht1 hm1
+        have ⟨hN2, _⟩ := seqEndTp_first_of_le_disj ntT lpT sfx hLe2 hSfxV ht2 hm2
+        exact hNoBoth hN1 hN2
+  · rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem ?_ hP.varsAtMostOneNull
+    intro vp1 vp2 hM1 hM2 hNoBoth hN1 hN2
+    have ⟨hV1, hLe1⟩ := hP.varsValid vp1 hM1
+    have ⟨hV2, hLe2⟩ := hP.varsValid vp2 hM2
+    have hVS1 := (seqValid_of_le ntT lpT sfx hLe1 hSfxV).1
+    have hVS2 := (seqValid_of_le ntT lpT sfx hLe2 hSfxV).1
+    rw [(seqValid_append ntT lpT vp1.seq sfx hV1 hVS1).2] at hN1
+    rw [(seqValid_append ntT lpT vp2.seq sfx hV2 hVS2).2] at hN2
+    exact hNoBoth (seqEndTp_null_imp ntT lpT sfx hVS1 hN1) (seqEndTp_null_imp ntT lpT sfx hVS2 hN2)
+
+/-- Merge two `ProdsWellTyped` lists whose head tokens are mutually disjoint and whose
+    `vars` cannot simultaneously be nullable. -/
+private theorem prodsWellTyped_merge
+    {ntSig loopSig : List Type}
+    {ntT : NTTypeMap Tok ntSig} {lpT : LoopTypeMap Tok loopSig}
+    {r : Type}
+    {t1 t2 : List (TermProd ntSig loopSig arr Tok Payload r)}
+    {v1 v2 : List (VarProd ntSig loopSig arr r)} {bound : Tp Tok}
+    (hP1 : ProdsWellTyped ntT lpT t1 v1 bound)
+    (hP2 : ProdsWellTyped ntT lpT t2 v2 bound)
+    (hTT : ∀ tp1 ∈ t1, ∀ tp2 ∈ t2, tp1.tok ≠ tp2.tok)
+    (hTV12 : ∀ tp1 ∈ t1, ∀ vp2 ∈ v2,
+      TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first = false)
+    (hTV21 : ∀ tp2 ∈ t2, ∀ vp1 ∈ v1,
+      TokSet.mem tp2.tok (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first = false)
+    (hVV : ∀ vp1 ∈ v1, ∀ vp2 ∈ v2, ∀ t,
+      TokSet.mem t (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first = true →
+      TokSet.mem t (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first = true → False)
+    (hVNull : ∀ vp1 ∈ v1, ∀ vp2 ∈ v2,
+      (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).nullable = true →
+      (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).nullable = true → False) :
+    ProdsWellTyped ntT lpT (t1 ++ t2) (v1 ++ v2) bound :=
+  { termsNodup := by
+      rw [List.map_append]
+      apply list_nodup_append_of_disj hP1.termsNodup hP2.termsNodup
+      intro tok h1 h2
+      rcases List.mem_map.mp h1 with ⟨tp1, hm1, rfl⟩
+      rcases List.mem_map.mp h2 with ⟨tp2, hm2, hEq⟩
+      exact hTT tp1 hm1 tp2 hm2 hEq.symm
+    termsValid := fun tp hM => (List.mem_append.mp hM).elim (hP1.termsValid tp) (hP2.termsValid tp)
+    varsValid := fun vp hM => (List.mem_append.mp hM).elim (hP1.varsValid vp) (hP2.varsValid vp)
+    termsVarsDisj := fun tp hMt vp hMv => by
+      rcases List.mem_append.mp hMt with ht1 | ht2 <;> rcases List.mem_append.mp hMv with hv1 | hv2
+      · exact hP1.termsVarsDisj tp ht1 vp hv1
+      · exact hTV12 tp ht1 vp hv2
+      · exact hTV21 tp ht2 vp hv1
+      · exact hP2.termsVarsDisj tp ht2 vp hv2
+    varsPairwiseDisj := List.pairwise_append.mpr ⟨hP1.varsPairwiseDisj, hP2.varsPairwiseDisj, hVV⟩
+    varsAtMostOneNull := List.pairwise_append.mpr ⟨hP1.varsAtMostOneNull, hP2.varsAtMostOneNull, hVNull⟩ }
+
+-- ---------------------------------------------------------------------------
+-- 4. Preservation across `expandNullSeq`, `expandVars`, `elimNTsAux`, `eliminatePlaceholders`
+-- ---------------------------------------------------------------------------
+
+/-- Well-typedness of `expandNullSeq` for any valid `NTSeq` starting from a nullable prefix `p`.
+    Parameterized by `minBound` (`minBound = nid.toNat + 1` in `elimNTsAux`, `minBound = 0` in
+    `substLoopDef`). The `.loop` case is vacuously dead by `Tp.separable`. -/
+private theorem expandNullSeq_wellTyped [Action arr]
+    {ntSig loopSig : List Type}
+    (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
+    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
+    (boundIds : List Nat) (ph : NTPred ntSig) (minBound : Nat)
+    (hNTs : ∀ {r} (nid : Idx ntSig r),
+      ((HList.lookup nid nts).eps.isSome = true → (ntT.get nid).nullable = true) ∧
+      ((HList.lookup nid nts).eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid nts).vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms (HList.lookup nid nts).vars (ntT.get nid))
+    (hNTVarsElim : ∀ {r} (nid : Idx ntSig r), minBound ≤ nid.toNat →
+      ∀ vp ∈ (HList.lookup nid nts).vars,
+        boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ vp.seq.consGt nid.toNat) :
+    {x r : Type} → (e : arr Unit x) → (s : NTSeq ntSig loopSig arr x r) →
+    ∀ {p : Tp Tok}, p.nullable = true → seqValid ntT lpT p s → consGe minBound s →
+    let res := DGNFNorm.expandNullSeq nts loops e s
+    let endTp := seqEndTp ntT lpT p s
+    ProdsWellTyped ntT lpT res.1 res.2.1 endTp ∧
+    (res.2.2.isSome = true → endTp.nullable = true) ∧
+    (res.2.2.isSome = true → ∀ vp ∈ res.2.1,
+      (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+    (∀ tp ∈ res.1, TokSet.mem tp.tok p.first = false) ∧
+    (∀ vp ∈ res.2.1, ∀ t,
+      TokSet.mem t (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = true →
+      TokSet.mem t p.first = false) ∧
+    (∀ vp ∈ res.2.1,
+      boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ consGe minBound vp.seq)
+  | _, _, e, .nil, p, hpN, _, _ => by
+    simp only [DGNFNorm.expandNullSeq, seqEndTp]
+    exact ⟨prodsWellTyped_empty ntT lpT p, fun _ => hpN, (fun _ _ h => by cases h),
+           (fun _ h => by cases h), (fun _ h => by cases h), (fun _ h => by cases h)⟩
+  | _, _, e, .map f rest, p, hpN, hSV, hGe =>
+    expandNullSeq_wellTyped nts loops ntT lpT boundIds ph minBound hNTs hNTVarsElim
+      (Action.actComp f e) rest hpN hSV hGe
+  | _, _, e, .loop lid rest, p, hpN, hSV, _ => by
+    rcases hSV with ⟨hSep, _⟩
+    rw [Tp.separable_not_left_nullable hSep] at hpN; cases hpN
+  | _, _, e, .cons nid rest, p, hpN, hSV, hGe => by
+    rcases hSV with ⟨hNe, hSep, hRestSV⟩
+    rcases hGe with ⟨hNidGe, hRestGe⟩
+    have hDisjPQ := Tp.seqSeparable_disjoint_first_of_nullable hSep hpN
+    let q := ntT.get nid
+    let p' := Tp.tConcat p q
+    let endTp := seqEndTp ntT lpT p' rest
+    have hQLeP' : TpLe q p' := tpLe_right_tConcat_of_nullable hpN hNe
+    have ⟨hRestSVQ, hEndLeQ⟩ := seqValid_of_le ntT lpT rest hQLeP' hRestSV
+    have ⟨hDEps, hDEpsNoNull, hDP⟩ := hNTs nid
+    let d := HList.lookup nid nts
+    let pairSfx := NTSeq.map (Action.actPair (Action.actConst e) Action.actId) rest
+    have hP1 : ProdsWellTyped ntT lpT
+        (d.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq pairSfx⟩)
+        (d.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩)
+        endTp :=
+      prodsWellTyped_append_suffix ntT lpT hDP pairSfx hRestSVQ hEndLeQ
+    have hT1DisjP : ∀ tp ∈ d.terms.map (fun tp => (⟨tp.tok, NTSeq.append tp.seq pairSfx⟩ : TermProd _ _ _ _ _ _)),
+        TokSet.mem tp.tok p.first = false := by
+      intro tp hM
+      rcases List.mem_map.mp hM with ⟨tp0, hM0, rfl⟩
+      cases hm : TokSet.mem tp0.tok p.first with
+      | false => rfl
+      | true => exact False.elim (hDisjPQ tp0.tok ⟨hm, prodsWellTyped_term_mem_first hDP hM0⟩)
+    have hV1DisjP : ∀ vp ∈ d.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩ : VarProd _ _ _ _)),
+        ∀ t, TokSet.mem t (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = true →
+             TokSet.mem t p.first = false := by
+      intro vp hM t ht
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      have ⟨hV0, hLe0⟩ := hDP.varsValid vp0 hM0
+      have hV0P' : TpLe (seqEndTp ntT lpT (ntT.get vp0.varId) vp0.seq) p' := tpLe_trans hLe0 hQLeP'
+      have hVS := (seqValid_of_le ntT lpT pairSfx hLe0 hRestSVQ).1
+      rw [(seqValid_append ntT lpT vp0.seq pairSfx hV0 hVS).2] at ht
+      cases hm0 : TokSet.mem t (seqEndTp ntT lpT (ntT.get vp0.varId) vp0.seq).first with
+      | true =>
+        cases hmp : TokSet.mem t p.first with
+        | false => rfl
+        | true => exact False.elim (hDisjPQ t ⟨hmp, hLe0.first t hm0⟩)
+      | false =>
+        have ⟨_, hNotP'⟩ := seqEndTp_first_of_le_disj ntT lpT pairSfx hV0P' hRestSV ht hm0
+        cases hmp : TokSet.mem t p.first with
+        | false => rfl
+        | true => rw [mem_first_tConcat hmp hNe] at hNotP'; cases hNotP'
+    have hV1Elim : ∀ vp ∈ d.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩ : VarProd _ _ _ _)),
+        boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ consGe minBound vp.seq := by
+      intro vp hM
+      rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+      have ⟨hB0, hPh0, hGt0⟩ := hNTVarsElim nid hNidGe vp0 hM0
+      exact ⟨hB0, hPh0, consGe_append vp0.seq pairSfx
+        (consGe_mono (Nat.le_trans hNidGe (Nat.le_succ _)) vp0.seq (consGe_of_consGt vp0.seq hGt0)) hRestGe⟩
+    unfold DGNFNorm.expandNullSeq; dsimp only
+    cases hEpsD : d.eps with
+    | none =>
+      exact ⟨hP1, (fun h => by cases h), (fun h => by cases h), hT1DisjP, hV1DisjP, hV1Elim⟩
+    | some e2 =>
+      have hQN : q.nullable = true := hDEps (by simp [d, hEpsD])
+      have hP'N : p'.nullable = true := by
+        simp [p', Tp.tConcat, Tp.isEmptyType, hpN, hQN]
+      have hV1NoNull : ∀ vp ∈ d.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩ : VarProd _ _ _ _)),
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false := by
+        intro vp hM
+        rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+        have ⟨hV0, hLe0⟩ := hDP.varsValid vp0 hM0
+        have hVS := (seqValid_of_le ntT lpT pairSfx hLe0 hRestSVQ).1
+        rw [(seqValid_append ntT lpT vp0.seq pairSfx hV0 hVS).2]
+        exact (seqEndTp_not_null_first ntT lpT pairSfx (hDEpsNoNull (by simp [d, hEpsD]) vp0 hM0) hVS).1
+      have hV1InP' : ∀ vp ∈ d.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩ : VarProd _ _ _ _)),
+          ∀ t, TokSet.mem t (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = true →
+               TokSet.mem t p'.first = true := by
+        intro vp hM t ht
+        rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+        have ⟨hV0, hLe0⟩ := hDP.varsValid vp0 hM0
+        have hVS := (seqValid_of_le ntT lpT pairSfx hLe0 hRestSVQ).1
+        rw [(seqValid_append ntT lpT vp0.seq pairSfx hV0 hVS).2] at ht
+        rw [(seqEndTp_not_null_first ntT lpT pairSfx (hDEpsNoNull (by simp [d, hEpsD]) vp0 hM0) hVS).2 t] at ht
+        exact hQLeP'.first t (hLe0.first t ht)
+      have hT1InP' : ∀ tp ∈ d.terms.map (fun tp => (⟨tp.tok, NTSeq.append tp.seq pairSfx⟩ : TermProd _ _ _ _ _ _)),
+          TokSet.mem tp.tok p'.first = true := by
+        intro tp hM
+        rcases List.mem_map.mp hM with ⟨tp0, hM0, rfl⟩
+        exact hQLeP'.first tp0.tok (prodsWellTyped_term_mem_first hDP hM0)
+      have ⟨hP2, hE2N, hE2NoNull, hT2DisjP', hV2DisjP', hV2Elim⟩ :=
+        expandNullSeq_wellTyped nts loops ntT lpT boundIds ph minBound hNTs hNTVarsElim
+          (Action.actPair e e2) rest hP'N hRestSV hRestGe
+      refine ⟨prodsWellTyped_merge hP1 hP2 ?_ ?_ ?_ ?_ ?_, hE2N, ?_, ?_, ?_, ?_⟩
+      · intro tp1 h1 tp2 h2 hEq
+        have hIn := hT1InP' tp1 h1; rw [hEq, hT2DisjP' tp2 h2] at hIn; cases hIn
+      · intro tp1 h1 vp2 h2
+        cases hm : TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+        | false => rfl
+        | true =>
+          have hNot := hV2DisjP' vp2 h2 tp1.tok hm
+          rw [hT1InP' tp1 h1] at hNot; cases hNot
+      · intro tp2 h2 vp1 h1
+        cases hm : TokSet.mem tp2.tok (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first with
+        | false => rfl
+        | true =>
+          have hIn := hV1InP' vp1 h1 tp2.tok hm
+          rw [hT2DisjP' tp2 h2] at hIn; cases hIn
+      · intro vp1 h1 vp2 h2 t ht1 ht2
+        have hIn := hV1InP' vp1 h1 t ht1
+        rw [hV2DisjP' vp2 h2 t ht2] at hIn; cases hIn
+      · intro vp1 h1 _ _ hN1 _
+        rw [hV1NoNull vp1 h1] at hN1; cases hN1
+      · intro hEps vp hM
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact hV1NoNull vp h1
+        · exact hE2NoNull hEps vp h2
+      · intro tp hM
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact hT1DisjP tp h1
+        · cases hm : TokSet.mem tp.tok p.first with
+          | false => rfl
+          | true =>
+            have hIn := mem_first_tConcat hm hNe
+            rw [hT2DisjP' tp h2] at hIn; cases hIn
+      · intro vp hM t ht
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact hV1DisjP vp h1 t ht
+        · cases hm : TokSet.mem t p.first with
+          | false => rfl
+          | true =>
+            have hIn := mem_first_tConcat hm hNe
+            rw [hV2DisjP' vp h2 t ht] at hIn; cases hIn
+      · intro vp hM
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact hV1Elim vp h1
+        · exact hV2Elim vp h2
+
+/-- Well-typedness & elimination invariant for `expandVars` under full unrestricted LL(1). -/
 private theorem expandVars_wellTyped [Action arr]
     {ntSig loopSig : List Type}
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
-    (boundIds : List Nat)
-    (hBoundTyped : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
-      (HList.lookup nid nts).vars = [] ∧
+    (boundIds : List Nat) (ph : NTPred ntSig) (minBound : Nat)
+    (hNTs : ∀ {r} (nid : Idx ntSig r),
       ((HList.lookup nid nts).eps.isSome = true → (ntT.get nid).nullable = true) ∧
-      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms [] (ntT.get nid)) :
+      ((HList.lookup nid nts).eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid nts).vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms (HList.lookup nid nts).vars (ntT.get nid))
+    (hBoundVarsNil : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
+      (HList.lookup nid nts).vars = [])
+    (hNTVarsElim : ∀ {r} (nid : Idx ntSig r), minBound ≤ nid.toNat →
+      ∀ vp ∈ (HList.lookup nid nts).vars,
+        boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ vp.seq.consGt nid.toNat) :
     {r : Type} → (vars : List (VarProd ntSig loopSig arr r)) → {bound : Tp Tok} →
     (∀ vp ∈ vars, seqValid ntT lpT (ntT.get vp.varId) vp.seq ∧
                   TpLe (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq) bound) →
     List.Pairwise
-      (fun vp1 vp2 => ∀ t, TokSet.mem t (ntT.get vp1.varId).first = true →
-                           TokSet.mem t (ntT.get vp2.varId).first = true → False) vars →
-    let res := DGNFNorm.expandVars nts boundIds vars
-    (res.1.map (·.tok)).Nodup ∧
-    (∀ tp ∈ res.1,
-      seqValid ntT lpT (Tp.tTok tp.tok) tp.seq ∧
-      TpLe (seqEndTp ntT lpT (Tp.tTok tp.tok) tp.seq) bound ∧
-      ∃ vp ∈ vars, boundIds.contains vp.varId.toNat = true ∧
-        TokSet.mem tp.tok (ntT.get vp.varId).first = true) ∧
-    (∀ vp' ∈ res.2.1, vp' ∈ vars ∧ boundIds.contains vp'.varId.toNat = false) ∧
-    (∀ tp ∈ res.1, ∀ vp' ∈ res.2.1, TokSet.mem tp.tok (ntT.get vp'.varId).first = false) ∧
+      (fun vp1 vp2 => ∀ t,
+        TokSet.mem t (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first = true →
+        TokSet.mem t (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first = true → False) vars →
     List.Pairwise
-      (fun vp1 vp2 => ∀ t, TokSet.mem t (ntT.get vp1.varId).first = true →
-                           TokSet.mem t (ntT.get vp2.varId).first = true → False) res.2.1 ∧
-    (res.2.2.isSome = true → bound.nullable = true)
-  | _, [], _, _, _ => by
+      (fun vp1 vp2 =>
+        (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).nullable = true →
+        (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).nullable = true → False) vars →
+    (∀ vp ∈ vars, ph.get vp.varId = true) →
+    (∀ vp ∈ vars, consGe minBound vp.seq) →
+    let res := DGNFNorm.expandVars nts loops boundIds vars
+    ProdsWellTyped ntT lpT res.1 res.2.1 bound ∧
+    (∀ tp ∈ res.1, ∃ vp ∈ vars,
+      TokSet.mem tp.tok (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).first = true) ∧
+    (∀ vp' ∈ res.2.1, ∃ vp ∈ vars,
+      TpLe (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq)
+           (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq)) ∧
+    (∀ vp' ∈ res.2.1,
+      boundIds.contains vp'.varId.toNat = false ∧ ph.get vp'.varId = true ∧ consGe minBound vp'.seq) ∧
+    (res.2.2.isSome = true → ∃ vp ∈ vars, (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = true) ∧
+    (res.2.2.isSome = true → ∀ vp' ∈ res.2.1,
+      (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq).nullable = false)
+  | _, [], bound, _, _, _, _, _ => by
     simp only [DGNFNorm.expandVars]
-    exact ⟨List.nodup_nil, (fun _ h => by cases h), (fun _ h => by cases h),
-           (fun _ h => by cases h), List.Pairwise.nil, (fun h => by cases h)⟩
-  | _, vp :: rest, bound, hVarsValid, hPairwise => by
-    have ⟨hVpRest, hRestPw⟩ := List.pairwise_cons.mp hPairwise
-    have hRestValid : ∀ vp' ∈ rest, seqValid ntT lpT (ntT.get vp'.varId) vp'.seq ∧
-        TpLe (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq) bound :=
-      fun vp' hm => hVarsValid vp' (List.Mem.tail _ hm)
-    have ⟨hAccNodup, hAccT, hAccV, hAccTV, hAccVPw, hAccEps⟩ :=
-      expandVars_wellTyped nts ntT lpT boundIds hBoundTyped rest hRestValid hRestPw
+    exact ⟨prodsWellTyped_empty ntT lpT bound,
+           (fun _ h => by cases h), (fun _ h => by cases h),
+           (fun _ h => by cases h), (fun h => by cases h), (fun h => by cases h)⟩
+  | _, vp :: rest, bound, hVarsValid, hPwDisj, hPwNull, hVarsPh, hVarsGe => by
+    have ⟨hVpRestDisj, hRestPwDisj⟩ := List.pairwise_cons.mp hPwDisj
+    have ⟨hVpRestNull, hRestPwNull⟩ := List.pairwise_cons.mp hPwNull
     have ⟨hVpValid, hVpLe⟩ := hVarsValid vp (List.Mem.head _)
+    have hVpPh := hVarsPh vp (List.Mem.head _)
+    have hVpGe := hVarsGe vp (List.Mem.head _)
+    have ⟨hAccP, hAccT, hAccV, hAccVElim, hAccEps, hAccEpsNoNull⟩ :=
+      expandVars_wellTyped nts loops ntT lpT boundIds ph minBound hNTs hBoundVarsNil hNTVarsElim rest
+        (fun vp' hm => hVarsValid vp' (List.Mem.tail _ hm))
+        hRestPwDisj hRestPwNull
+        (fun vp' hm => hVarsPh vp' (List.Mem.tail _ hm))
+        (fun vp' hm => hVarsGe vp' (List.Mem.tail _ hm))
     unfold DGNFNorm.expandVars; dsimp only
     cases hB : boundIds.contains vp.varId.toNat with
     | false =>
       simp only [Bool.not_false, ↓reduceIte]
-      refine ⟨hAccNodup, ?_, ?_, ?_, ?_, hAccEps⟩
-      · intro tp hM
-        rcases hAccT tp hM with ⟨hV, hL, vp0, hM0, hC0, hF0⟩
-        exact ⟨hV, hL, vp0, List.Mem.tail _ hM0, hC0, hF0⟩
+      have hOne : ProdsWellTyped (Payload := Payload) ntT lpT [] [vp] bound :=
+        { termsNodup := List.nodup_nil
+          termsValid := fun _ h => by cases h
+          varsValid := fun vp' hm => by simp only [List.mem_singleton] at hm; subst hm; exact ⟨hVpValid, hVpLe⟩
+          termsVarsDisj := fun _ h => by cases h
+          varsPairwiseDisj := List.pairwise_singleton _ _
+          varsAtMostOneNull := List.pairwise_singleton _ _ }
+      have hMerged : ProdsWellTyped ntT lpT ([] ++ (DGNFNorm.expandVars nts loops boundIds rest).1)
+          ([vp] ++ (DGNFNorm.expandVars nts loops boundIds rest).2.1) bound :=
+        prodsWellTyped_merge hOne hAccP
+          (fun _ h => by cases h) (fun _ h => by cases h)
+          (fun tp2 ht2 vp1 hv1 => by
+            simp only [List.mem_singleton] at hv1; subst hv1
+            rcases hAccT tp2 ht2 with ⟨vp0, hm0, hf0⟩
+            cases hm : TokSet.mem tp2.tok (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first with
+            | false => rfl
+            | true => exact False.elim (hVpRestDisj vp0 hm0 tp2.tok hm hf0))
+          (fun vp1 hv1 vp2 hv2 t ht1 ht2 => by
+            simp only [List.mem_singleton] at hv1; subst hv1
+            rcases hAccV vp2 hv2 with ⟨vp0, hm0, hle0⟩
+            exact hVpRestDisj vp0 hm0 t ht1 (hle0.first t ht2))
+          (fun vp1 hv1 vp2 hv2 hN1 hN2 => by
+            simp only [List.mem_singleton] at hv1; subst hv1
+            rcases hAccV vp2 hv2 with ⟨vp0, hm0, hle0⟩
+            exact hVpRestNull vp0 hm0 hN1 (hle0.null hN2))
+      refine ⟨hMerged, ?_, ?_, ?_, ?_, ?_⟩
+      · intro tp hM; rcases hAccT tp hM with ⟨vp0, hm0, hf0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hf0⟩
       · intro vp' hM
         cases hM with
-        | head => exact ⟨List.Mem.head _, hB⟩
-        | tail _ hIn =>
-          have ⟨h1, h2⟩ := hAccV vp' hIn
-          exact ⟨List.Mem.tail _ h1, h2⟩
-      · intro tp hMt vp' hMv
-        cases hMv with
+        | head => exact ⟨vp, List.Mem.head _, tpLe_refl _⟩
+        | tail _ hin => rcases hAccV vp' hin with ⟨vp0, hm0, hle0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hle0⟩
+      · intro vp' hM
+        cases hM with
+        | head => exact ⟨hB, hVpPh, hVpGe⟩
+        | tail _ hin => exact hAccVElim vp' hin
+      · intro hE; rcases hAccEps hE with ⟨vp0, hm0, hn0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hn0⟩
+      · intro hE vp' hM
+        cases hM with
         | head =>
-          rcases hAccT tp hMt with ⟨_, _, vp0, hM0, _, hF0⟩
-          cases hMem : TokSet.mem tp.tok (ntT.get vp.varId).first with
+          rcases hAccEps hE with ⟨vp0, hm0, hn0⟩
+          cases hn : (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable with
           | false => rfl
-          | true => exact False.elim (hVpRest vp0 hM0 tp.tok hMem hF0)
-        | tail _ hIn => exact hAccTV tp hMt vp' hIn
-      · exact List.pairwise_cons.mpr ⟨fun vp' hMv => hVpRest vp' (hAccV vp' hMv).1, hAccVPw⟩
+          | true => exact False.elim (hVpRestNull vp0 hm0 hn hn0)
+        | tail _ hin => exact hAccEpsNoNull hE vp' hin
     | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      have ⟨hAlphaVarsNil, hAlphaEps, hAlphaProds⟩ := hBoundTyped vp.varId hB
-      have hNewVarsNil : ((HList.lookup vp.varId nts).vars.map fun av =>
+      have ⟨hAlphaEps, _, hAlphaProds⟩ := hNTs vp.varId
+      have hAlphaVarsNil := hBoundVarsNil vp.varId hB
+      let alphaDef := HList.lookup vp.varId nts
+      have hNewVarsNil : (alphaDef.vars.map fun av =>
           (⟨av.targetType, av.varId, NTSeq.append av.seq vp.seq⟩ : VarProd _ _ _ _)) = [] := by
-        rw [hAlphaVarsNil]; rfl
+        simp [alphaDef, hAlphaVarsNil]
       rw [hNewVarsNil, List.nil_append]
-      let newTerms := (HList.lookup vp.varId nts).terms.map fun tp0 =>
+      let endVp := seqEndTp ntT lpT (ntT.get vp.varId) vp.seq
+      let newTerms := alphaDef.terms.map fun tp0 =>
         (⟨tp0.tok, NTSeq.append tp0.seq vp.seq⟩ : TermProd _ _ _ _ _ _)
-      have hNewNodup : (newTerms.map (·.tok)).Nodup := by
-        have hEq : newTerms.map (·.tok) = (HList.lookup vp.varId nts).terms.map (·.tok) := by
-          dsimp only [newTerms]; rw [List.map_map]; rfl
-        rw [hEq]; exact hAlphaProds.termsNodup
-      have hNewInFirst : ∀ tp ∈ newTerms, TokSet.mem tp.tok (ntT.get vp.varId).first = true := by
+      have hPNew : ProdsWellTyped ntT lpT newTerms [] endVp := by
+        have hS := prodsWellTyped_append_suffix ntT lpT hAlphaProds vp.seq hVpValid (tpLe_refl endVp)
+        rw [hNewVarsNil] at hS; exact hS
+      have hNewInAlphaFirst : ∀ tp ∈ newTerms, TokSet.mem tp.tok (ntT.get vp.varId).first = true := by
         intro tp hM
         rcases List.mem_map.mp hM with ⟨tp0, hM0, rfl⟩
         exact prodsWellTyped_term_mem_first hAlphaProds hM0
-      refine ⟨?_, ?_, ?_, ?_, hAccVPw, ?_⟩
-      · rw [List.map_append]
-        apply list_nodup_append_of_disj hNewNodup hAccNodup
-        intro tok hInNew hInAcc
-        rcases List.mem_map.mp hInNew with ⟨tpN, hMtN, rfl⟩
-        rcases List.mem_map.mp hInAcc with ⟨tpA, hMtA, hEqTok⟩
-        rcases hAccT tpA hMtA with ⟨_, _, vp0, hM0, _, hF0⟩
-        rw [hEqTok] at hF0
-        exact hVpRest vp0 hM0 tpN.tok (hNewInFirst tpN hMtN) hF0
+      let nullTriple := match alphaDef.eps with
+        | none => ([], [], none)
+        | some epsAct => DGNFNorm.expandNullSeq nts loops epsAct vp.seq
+      have hVpBundle :
+          ProdsWellTyped ntT lpT (newTerms ++ nullTriple.1) nullTriple.2.1 endVp ∧
+          (nullTriple.2.2.isSome = true → endVp.nullable = true) ∧
+          (nullTriple.2.2.isSome = true → ∀ vp' ∈ nullTriple.2.1,
+            (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq).nullable = false) ∧
+          (∀ vp' ∈ nullTriple.2.1,
+            boundIds.contains vp'.varId.toNat = false ∧ ph.get vp'.varId = true ∧ consGe minBound vp'.seq) := by
+        dsimp only [nullTriple]
+        cases hAE : alphaDef.eps with
+        | none =>
+          rw [List.append_nil]
+          exact ⟨hPNew, (fun h => by cases h), (fun h => by cases h), (fun _ h => by cases h)⟩
+        | some epsAct =>
+          have hAlphaNull : (ntT.get vp.varId).nullable = true := hAlphaEps (by simp [alphaDef, hAE])
+          have ⟨hPN, hNEps, hNEpsNoNull, hNTDisj, hNVDisj, hNVElim⟩ :=
+            expandNullSeq_wellTyped nts loops ntT lpT boundIds ph minBound hNTs hNTVarsElim
+              epsAct vp.seq hAlphaNull hVpValid hVpGe
+          refine ⟨?_, hNEps, hNEpsNoNull, hNVElim⟩
+          have hM := prodsWellTyped_merge hPNew hPN
+            (fun tp1 h1 tp2 h2 hEq => by
+              have hIn := hNewInAlphaFirst tp1 h1; rw [hEq, hNTDisj tp2 h2] at hIn; cases hIn)
+            (fun tp1 h1 vp2 h2 => by
+              cases hm : TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+              | false => rfl
+              | true =>
+                have hNot := hNVDisj vp2 h2 tp1.tok hm
+                rw [hNewInAlphaFirst tp1 h1] at hNot; cases hNot)
+            (fun _ _ _ h => by cases h)
+            (fun _ h => by cases h)
+            (fun _ h => by cases h)
+          simpa using hM
+      rcases hVpBundle with ⟨hPB, hBEps, hBEpsNoNull, hBVElim⟩
+      have hPB_bound := prodsWellTyped_mono_bound hVpLe hPB
+      have hAllMerged : ProdsWellTyped ntT lpT
+          ((newTerms ++ nullTriple.1) ++ (DGNFNorm.expandVars nts loops boundIds rest).1)
+          (nullTriple.2.1 ++ (DGNFNorm.expandVars nts loops boundIds rest).2.1) bound :=
+        prodsWellTyped_merge hPB_bound hAccP
+          (fun tp1 h1 tp2 h2 hEq => by
+            rcases hAccT tp2 h2 with ⟨vp0, hm0, hf0⟩
+            rw [← hEq] at hf0
+            exact hVpRestDisj vp0 hm0 tp1.tok (prodsWellTyped_term_mem_first hPB h1) hf0)
+          (fun tp1 h1 vp2 h2 => by
+            rcases hAccV vp2 h2 with ⟨vp0, hm0, hle0⟩
+            cases hm : TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+            | false => rfl
+            | true =>
+              exact False.elim (hVpRestDisj vp0 hm0 tp1.tok (prodsWellTyped_term_mem_first hPB h1) (hle0.first _ hm)))
+          (fun tp2 h2 vp1 h1 => by
+            rcases hAccT tp2 h2 with ⟨vp0, hm0, hf0⟩
+            cases hm : TokSet.mem tp2.tok (seqEndTp ntT lpT (ntT.get vp1.varId) vp1.seq).first with
+            | false => rfl
+            | true =>
+              exact False.elim (hVpRestDisj vp0 hm0 tp2.tok (prodsWellTyped_var_end_first_sub hPB h1 hm) hf0))
+          (fun vp1 h1 vp2 h2 t ht1 ht2 => by
+            rcases hAccV vp2 h2 with ⟨vp0, hm0, hle0⟩
+            exact hVpRestDisj vp0 hm0 t (prodsWellTyped_var_end_first_sub hPB h1 ht1) (hle0.first t ht2))
+          (fun vp1 h1 vp2 h2 hN1 hN2 => by
+            rcases hAccV vp2 h2 with ⟨vp0, hm0, hle0⟩
+            exact hVpRestNull vp0 hm0 ((hPB.varsValid vp1 h1).2.null hN1) (hle0.null hN2))
+      refine ⟨hAllMerged, ?_, ?_, ?_, ?_, ?_⟩
       · intro tp hM
-        rcases List.mem_append.mp hM with hInNew | hInAcc
-        · rcases List.mem_map.mp hInNew with ⟨tp0, hM0, rfl⟩
-          have ⟨hV0, hLe0⟩ := hAlphaProds.termsValid tp0 hM0
-          have ⟨hVSeq, hLeSeq⟩ := seqValid_of_le ntT lpT vp.seq hLe0 hVpValid
-          have ⟨hVApp, hEqApp⟩ := seqValid_append ntT lpT tp0.seq vp.seq hV0 hVSeq
-          refine ⟨hVApp, ?_, vp, List.Mem.head _, hB, prodsWellTyped_term_mem_first hAlphaProds hM0⟩
-          rw [hEqApp]
-          exact tpLe_trans hLeSeq hVpLe
-        · rcases hAccT tp hInAcc with ⟨hV, hL, vp0, hM0, hC0, hF0⟩
-          exact ⟨hV, hL, vp0, List.Mem.tail _ hM0, hC0, hF0⟩
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact ⟨vp, List.Mem.head _, prodsWellTyped_term_mem_first hPB h1⟩
+        · rcases hAccT tp h2 with ⟨vp0, hm0, hf0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hf0⟩
       · intro vp' hM
-        have ⟨h1, h2⟩ := hAccV vp' hM
-        exact ⟨List.Mem.tail _ h1, h2⟩
-      · intro tp hMt vp' hMv
-        rcases List.mem_append.mp hMt with hInNew | hInAcc
-        · cases hMem : TokSet.mem tp.tok (ntT.get vp'.varId).first with
-          | false => rfl
-          | true =>
-            exact False.elim (hVpRest vp' (hAccV vp' hMv).1 tp.tok (hNewInFirst tp hInNew) hMem)
-        · exact hAccTV tp hInAcc vp' hMv
-      · intro hEps
-        rw [option_orElse_isSome] at hEps
-        rcases hEps with hNewE | hOldE
-        · cases hAE : (HList.lookup vp.varId nts).eps with
-          | none => simp [hAE] at hNewE
-          | some _ =>
-            have hAN : (ntT.get vp.varId).nullable = true := hAlphaEps (by simp [hAE])
-            cases hPM : vp.seq.extractPureMap with
-            | none => simp [hAE, hPM] at hNewE
-            | some _ =>
-              have hSeqNull : ∀ {x y : Type} (s : NTSeq ntSig loopSig arr x y) (p : Tp Tok),
-                  s.extractPureMap.isSome = true → seqEndTp ntT lpT p s = p := by
-                intro x y s p hP
-                induction s with
-                | nil => rfl
-                | map _ rest ih =>
-                  have hR : rest.extractPureMap.isSome = true := by
-                    unfold NTSeq.extractPureMap at hP
-                    cases hr : rest.extractPureMap with
-                    | none => simp [hr] at hP
-                    | some _ => rfl
-                  exact ih hR
-                | cons _ _ => simp [NTSeq.extractPureMap] at hP
-                | loop _ _ => simp [NTSeq.extractPureMap] at hP
-              have hEndEq := hSeqNull vp.seq (ntT.get vp.varId) (by simp [hPM])
-              rw [hEndEq] at hVpLe
-              exact hVpLe.null hAN
-        · exact hAccEps hOldE
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact ⟨vp, List.Mem.head _, (hPB.varsValid vp' h1).2⟩
+        · rcases hAccV vp' h2 with ⟨vp0, hm0, hle0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hle0⟩
+      · intro vp' hM
+        rcases List.mem_append.mp hM with h1 | h2
+        · exact hBVElim vp' h1
+        · exact hAccVElim vp' h2
+      · intro hE
+        rcases (option_orElse_isSome _ _).mp hE with h1 | h2
+        · exact ⟨vp, List.Mem.head _, hBEps h1⟩
+        · rcases hAccEps h2 with ⟨vp0, hm0, hn0⟩; exact ⟨vp0, List.Mem.tail _ hm0, hn0⟩
+      · intro hE vp' hM
+        rcases (option_orElse_isSome _ _).mp hE with h1 | h2
+        · rcases List.mem_append.mp hM with hv1 | hv2
+          · exact hBEpsNoNull h1 vp' hv1
+          · rcases hAccV vp' hv2 with ⟨vp0, hm0, hle0⟩
+            cases hn : (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq).nullable with
+            | false => rfl
+            | true => exact False.elim (hVpRestNull vp0 hm0 (hBEps h1) (hle0.null hn))
+        · rcases List.mem_append.mp hM with hv1 | hv2
+          · rcases hAccEps h2 with ⟨vp0, hm0, hn0⟩
+            cases hn : (seqEndTp ntT lpT (ntT.get vp'.varId) vp'.seq).nullable with
+            | false => rfl
+            | true => exact False.elim (hVpRestNull vp0 hm0 ((hPB.varsValid vp' hv1).2.null hn) hn0)
+          · exact hAccEpsNoNull h2 vp' hv2
 
 private theorem substNTDef_wellTyped [Action arr]
     {ntSig loopSig : List Type}
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
-    (boundIds : List Nat)
-    (hBoundTyped : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
-      (HList.lookup nid nts).vars = [] ∧
+    (boundIds : List Nat) (ph : NTPred ntSig) (minBound : Nat)
+    (hNTs : ∀ {r} (nid : Idx ntSig r),
       ((HList.lookup nid nts).eps.isSome = true → (ntT.get nid).nullable = true) ∧
-      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms [] (ntT.get nid))
+      ((HList.lookup nid nts).eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid nts).vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms (HList.lookup nid nts).vars (ntT.get nid))
+    (hBoundVarsNil : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
+      (HList.lookup nid nts).vars = [])
+    (hNTVarsElim : ∀ {r} (nid : Idx ntSig r), minBound ≤ nid.toNat →
+      ∀ vp ∈ (HList.lookup nid nts).vars,
+        boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ vp.seq.consGt nid.toNat)
     {r : Type} (d : OpenNTDef ntSig loopSig arr Tok Payload r) (bound : Tp Tok)
     (hEps : d.eps.isSome = true → bound.nullable = true)
-    (hP : ProdsWellTyped ntT lpT d.terms d.vars bound) :
-    let d' := DGNFNorm.substNTDef nts boundIds d
+    (hEpsNoNull : d.eps.isSome = true → ∀ vp ∈ d.vars,
+      (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false)
+    (hP : ProdsWellTyped ntT lpT d.terms d.vars bound)
+    (hVarsPh : ∀ vp ∈ d.vars, ph.get vp.varId = true)
+    (hVarsGe : ∀ vp ∈ d.vars, consGe minBound vp.seq) :
+    let d' := DGNFNorm.substNTDef nts loops boundIds d
     (d'.eps.isSome = true → bound.nullable = true) ∧
-    ProdsWellTyped ntT lpT d'.terms d'.vars bound := by
-  have ⟨hExNodup, hExT, hExV, hExTV, hExVPw, hExEps⟩ :=
-    expandVars_wellTyped nts ntT lpT boundIds hBoundTyped d.vars hP.varsValid hP.varsPairwiseDisj
+    (d'.eps.isSome = true → ∀ vp ∈ d'.vars,
+      (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+    ProdsWellTyped ntT lpT d'.terms d'.vars bound ∧
+    (∀ vp ∈ d'.vars, boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ consGe minBound vp.seq) ∧
+    (d.vars = [] → d'.vars = []) := by
+  have ⟨hExP, hExT, hExV, hExVElim, hExEps, hExEpsNoNull⟩ :=
+    expandVars_wellTyped nts loops ntT lpT boundIds ph minBound hNTs hBoundVarsNil hNTVarsElim
+      d.vars hP.varsValid hP.varsPairwiseDisj hP.varsAtMostOneNull hVarsPh hVarsGe
   dsimp only [DGNFNorm.substNTDef]
-  refine ⟨fun hE => ?_, ?_⟩
+  refine ⟨fun hE => ?_, fun hE vp hM => ?_, ?_, hExVElim, fun hNil => by simp [hNil, DGNFNorm.expandVars]⟩
   · rcases (option_orElse_isSome _ _).mp hE with h1 | h2
     · exact hEps h1
-    · exact hExEps h2
-  · refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_, termsVarsDisj := ?_, varsPairwiseDisj := hExVPw }
-    · rw [List.map_append]
-      apply list_nodup_append_of_disj hP.termsNodup hExNodup
-      intro tok hIn1 hIn2
-      rcases List.mem_map.mp hIn1 with ⟨tp1, hMt1, rfl⟩
-      rcases List.mem_map.mp hIn2 with ⟨tp2, hMt2, hEq⟩
-      rcases hExT tp2 hMt2 with ⟨_, _, vp0, hMv0, _, hF0⟩
-      rw [hEq] at hF0
-      rw [hP.termsVarsDisj tp1 hMt1 vp0 hMv0] at hF0; cases hF0
-    · intro tp hM
-      rcases List.mem_append.mp hM with h1 | h2
-      · exact hP.termsValid tp h1
-      · have ⟨hV, hL, _⟩ := hExT tp h2; exact ⟨hV, hL⟩
-    · intro vp hM
-      exact hP.varsValid vp (hExV vp hM).1
-    · intro tp hMt vp hMv
-      rcases List.mem_append.mp hMt with h1 | h2
-      · exact hP.termsVarsDisj tp h1 vp (hExV vp hMv).1
-      · exact hExTV tp h2 vp hMv
+    · rcases hExEps h2 with ⟨vp0, hm0, hn0⟩
+      exact (hP.varsValid vp0 hm0).2.null hn0
+  · rcases (option_orElse_isSome _ _).mp hE with h1 | h2
+    · rcases hExV vp hM with ⟨vp0, hm0, hle0⟩
+      cases hn : (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable with
+      | false => rfl
+      | true =>
+        have h0 := hle0.null hn
+        rw [hEpsNoNull h1 vp0 hm0] at h0; cases h0
+    · exact hExEpsNoNull h2 vp hM
+  · have hTOnly : ProdsWellTyped ntT lpT d.terms [] bound :=
+      { termsNodup := hP.termsNodup
+        termsValid := hP.termsValid
+        varsValid := fun _ h => by cases h
+        termsVarsDisj := fun _ _ _ h => by cases h
+        varsPairwiseDisj := List.Pairwise.nil
+        varsAtMostOneNull := List.Pairwise.nil }
+    have hM := prodsWellTyped_merge hTOnly hExP
+      (fun tp1 h1 tp2 h2 hEq => by
+        rcases hExT tp2 h2 with ⟨vp0, hm0, hf0⟩
+        rw [← hEq, hP.termsVarsDisj tp1 h1 vp0 hm0] at hf0; cases hf0)
+      (fun tp1 h1 vp2 h2 => by
+        rcases hExV vp2 h2 with ⟨vp0, hm0, hle0⟩
+        cases hm : TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+        | false => rfl
+        | true =>
+          have h0 := hle0.first tp1.tok hm
+          rw [hP.termsVarsDisj tp1 h1 vp0 hm0] at h0; cases h0)
+      (fun _ _ _ h => by cases h)
+      (fun _ h => by cases h)
+      (fun _ h => by cases h)
+    simpa using hM
 
 private theorem substLoopDef_wellTyped [Action arr]
     {ntSig loopSig : List Type}
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
-    (boundIds : List Nat)
-    (hBoundTyped : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
-      (HList.lookup nid nts).vars = [] ∧
+    (boundIds : List Nat) (ph : NTPred ntSig)
+    (hNTs : ∀ {r} (nid : Idx ntSig r),
       ((HList.lookup nid nts).eps.isSome = true → (ntT.get nid).nullable = true) ∧
-      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms [] (ntT.get nid))
+      ((HList.lookup nid nts).eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid nts).vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid nts).terms (HList.lookup nid nts).vars (ntT.get nid))
+    (hBoundVarsNil : ∀ {r} (nid : Idx ntSig r), boundIds.contains nid.toNat = true →
+      (HList.lookup nid nts).vars = [])
+    (hAllNTVarsElim : ∀ {r} (nid : Idx ntSig r) (vp : VarProd ntSig loopSig arr r),
+      vp ∈ (HList.lookup nid nts).vars →
+      boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true ∧ vp.seq.consGt nid.toNat)
     {acc : Type} (d : OpenLoopDef ntSig loopSig arr Tok Payload acc) (bound : Tp Tok)
-    (hP : ProdsWellTyped ntT lpT d.terms d.vars bound) :
-    let d' := DGNFNorm.substLoopDef nts boundIds d
-    ProdsWellTyped ntT lpT d'.terms d'.vars bound := by
-  have ⟨hExNodup, hExT, hExV, hExTV, hExVPw, _⟩ :=
-    expandVars_wellTyped nts ntT lpT boundIds hBoundTyped d.vars hP.varsValid hP.varsPairwiseDisj
+    (hP : ProdsWellTyped ntT lpT d.terms d.vars bound)
+    (hVarsPh : ∀ vp ∈ d.vars, ph.get vp.varId = true) :
+    let d' := DGNFNorm.substLoopDef nts loops boundIds d
+    ProdsWellTyped ntT lpT d'.terms d'.vars bound ∧
+    (∀ vp ∈ d'.vars, boundIds.contains vp.varId.toNat = false ∧ ph.get vp.varId = true) := by
+  have ⟨hExP, hExT, hExV, hExVElim, _, _⟩ :=
+    expandVars_wellTyped nts loops ntT lpT boundIds ph 0 hNTs hBoundVarsNil
+      (fun nid _ vp hM => hAllNTVarsElim nid vp hM)
+      d.vars hP.varsValid hP.varsPairwiseDisj hP.varsAtMostOneNull hVarsPh
+      (fun vp _ => consGe_zero vp.seq)
   dsimp only [DGNFNorm.substLoopDef]
-  refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_, termsVarsDisj := ?_, varsPairwiseDisj := hExVPw }
-  · rw [List.map_append]
-    apply list_nodup_append_of_disj hP.termsNodup hExNodup
-    intro tok hIn1 hIn2
-    rcases List.mem_map.mp hIn1 with ⟨tp1, hMt1, rfl⟩
-    rcases List.mem_map.mp hIn2 with ⟨tp2, hMt2, hEq⟩
-    rcases hExT tp2 hMt2 with ⟨_, _, vp0, hMv0, _, hF0⟩
-    rw [hEq] at hF0
-    rw [hP.termsVarsDisj tp1 hMt1 vp0 hMv0] at hF0; cases hF0
-  · intro tp hM
-    rcases List.mem_append.mp hM with h1 | h2
-    · exact hP.termsValid tp h1
-    · have ⟨hV, hL, _⟩ := hExT tp h2; exact ⟨hV, hL⟩
-  · intro vp hM
-    exact hP.varsValid vp (hExV vp hM).1
-  · intro tp hMt vp hMv
-    rcases List.mem_append.mp hMt with h1 | h2
-    · exact hP.termsVarsDisj tp h1 vp (hExV vp hMv).1
-    · exact hExTV tp h2 vp hMv
+  refine ⟨?_, fun vp hM => ⟨(hExVElim vp hM).1, (hExVElim vp hM).2.1⟩⟩
+  have hTOnly : ProdsWellTyped ntT lpT d.terms [] bound :=
+    { termsNodup := hP.termsNodup
+      termsValid := hP.termsValid
+      varsValid := fun _ h => by cases h
+      termsVarsDisj := fun _ _ _ h => by cases h
+      varsPairwiseDisj := List.Pairwise.nil
+      varsAtMostOneNull := List.Pairwise.nil }
+  have hM := prodsWellTyped_merge hTOnly hExP
+    (fun tp1 h1 tp2 h2 hEq => by
+      rcases hExT tp2 h2 with ⟨vp0, hm0, hf0⟩
+      rw [← hEq, hP.termsVarsDisj tp1 h1 vp0 hm0] at hf0; cases hf0)
+    (fun tp1 h1 vp2 h2 => by
+      rcases hExV vp2 h2 with ⟨vp0, hm0, hle0⟩
+      cases hm : TokSet.mem tp1.tok (seqEndTp ntT lpT (ntT.get vp2.varId) vp2.seq).first with
+      | false => rfl
+      | true =>
+        have h0 := hle0.first tp1.tok hm
+        rw [hP.termsVarsDisj tp1 h1 vp0 hm0] at h0; cases h0)
+    (fun _ _ _ h => by cases h)
+    (fun _ h => by cases h)
+    (fun _ h => by cases h)
+  simpa using hM
+
+private theorem idx_toNat_lt_length {sig : List Type} :
+    {r : Type} → (i : Idx sig r) → i.toNat < sig.length
+  | _, .here => Nat.zero_lt_succ _
+  | _, .there i' => Nat.succ_lt_succ (idx_toNat_lt_length i')
+
+/-- Right-to-left invariant for `DGNFNorm.elimNTsAux`: after processing indices `≥ k`
+    (where `ShiftRen k f` and `sub.length + k = fullSig.length`), every NT stays well-typed,
+    every NT with `nid.toNat ≥ k` has all `boundIds` eliminated, and `vars = []` is preserved. -/
+private theorem elimNTsAux_typed [Action arr]
+    {fullSig loopSig : List Type}
+    (boundIds : List Nat) (ph : NTPred fullSig)
+    (ntT : NTTypeMap Tok fullSig) (lpT : LoopTypeMap Tok loopSig)
+    (loops : HList (OpenLoopDef fullSig loopSig arr Tok Payload) loopSig)
+    (cur : HList (OpenNTDef fullSig loopSig arr Tok Payload) fullSig)
+    (hCurTyped : ∀ {r} (nid : Idx fullSig r),
+      ((HList.lookup nid cur).eps.isSome = true → (ntT.get nid).nullable = true) ∧
+      ((HList.lookup nid cur).eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid cur).vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid cur).terms (HList.lookup nid cur).vars (ntT.get nid))
+    (hCurPh : ∀ {r} (nid : Idx fullSig r) (vp : VarProd fullSig loopSig arr r),
+      vp ∈ (HList.lookup nid cur).vars → ph.get vp.varId = true)
+    (hCurDag : ∀ {r} (nid : Idx fullSig r) (vp : VarProd fullSig loopSig arr r),
+      vp ∈ (HList.lookup nid cur).vars → vp.seq.consGt nid.toNat)
+    (hCurBoundNil : ∀ {r} (nid : Idx fullSig r), boundIds.contains nid.toNat = true →
+      (HList.lookup nid cur).vars = []) :
+    {sub : List Type} → (k : Nat) → (f : Ren sub fullSig) →
+    ShiftRen k f → sub.length + k = fullSig.length →
+    let nts' := DGNFNorm.elimNTsAux boundIds loops cur f
+    (∀ {r} (nid : Idx fullSig r),
+      ((HList.lookup nid nts').eps.isSome = true → (ntT.get nid).nullable = true) ∧
+      ((HList.lookup nid nts').eps.isSome = true →
+        ∀ vp ∈ (HList.lookup nid nts').vars,
+          (seqEndTp ntT lpT (ntT.get vp.varId) vp.seq).nullable = false) ∧
+      ProdsWellTyped ntT lpT (HList.lookup nid nts').terms (HList.lookup nid nts').vars (ntT.get nid)) ∧
+    (∀ {r} (nid : Idx fullSig r) (vp : VarProd fullSig loopSig arr r),
+      vp ∈ (HList.lookup nid nts').vars → ph.get vp.varId = true) ∧
+    (∀ {r} (nid : Idx fullSig r) (vp : VarProd fullSig loopSig arr r),
+      vp ∈ (HList.lookup nid nts').vars → vp.seq.consGt nid.toNat) ∧
+    (∀ {r} (nid : Idx fullSig r), k ≤ nid.toNat →
+      ∀ vp ∈ (HList.lookup nid nts').vars, boundIds.contains vp.varId.toNat = false) ∧
+    (∀ {r} (nid : Idx fullSig r), (HList.lookup nid cur).vars = [] → (HList.lookup nid nts').vars = [])
+  | [], k, _, _, hLen => by
+    simp only [DGNFNorm.elimNTsAux]
+    refine ⟨hCurTyped, hCurPh, hCurDag, fun nid hGe => ?_, fun _ h => h⟩
+    have hLt := idx_toNat_lt_length nid
+    simp only [List.length_nil, Nat.zero_add] at hLen
+    omega
+  | _ :: sub', k, f, hSh, hLen => by
+    have hSh' : ShiftRen (k + 1) (fun i => f (.there i)) := fun i => by
+      dsimp only; have := hSh (.there i); simp only [Idx.toNat] at this; omega
+    have hLen' : sub'.length + (k + 1) = fullSig.length := by
+      simp only [List.length_cons] at hLen; omega
+    have ⟨hT', hPh', hDag', hElim', hNil'⟩ :=
+      elimNTsAux_typed boundIds ph ntT lpT loops cur hCurTyped hCurPh hCurDag hCurBoundNil
+        (k + 1) (fun i => f (.there i)) hSh' hLen'
+    let cur' := DGNFNorm.elimNTsAux boundIds loops cur (fun i => f (.there i))
+    let target := f .here
+    have hTargetNat : target.toNat = k := by
+      have := hSh .here; simp only [Idx.toNat, Nat.zero_add] at this; exact this
+    have hBoundNil' : ∀ {r} (nid : Idx fullSig r), boundIds.contains nid.toNat = true →
+        (HList.lookup nid cur').vars = [] :=
+      fun nid hB => hNil' nid (hCurBoundNil nid hB)
+    have hSub := substNTDef_wellTyped cur' loops ntT lpT boundIds ph (k + 1) hT' hBoundNil'
+      (fun nid hGe vp hM => ⟨hElim' nid hGe vp hM, hPh' nid vp hM, hDag' nid vp hM⟩)
+      (HList.lookup target cur') (ntT.get target)
+      (hT' target).1 (hT' target).2.1 (hT' target).2.2
+      (hPh' target)
+      (fun vp hM => consGe_of_consGt vp.seq (hTargetNat ▸ hDag' target vp hM))
+    rcases hSub with ⟨hSubE, hSubEN, hSubP, hSubV, hSubNil⟩
+    unfold DGNFNorm.elimNTsAux; dsimp only
+    refine ⟨fun nid => ?_, fun nid vp hM => ?_, fun nid vp hM => ?_, fun nid hGe vp hM => ?_, fun nid hNil => ?_⟩
+    · by_cases hEq : nid.toNat = target.toNat
+      · rcases idx_toNat_eq nid target hEq with ⟨rfl, rfl⟩
+        rw [lookup_hupdate_same]; exact ⟨hSubE, hSubEN, hSubP⟩
+      · rw [lookup_hupdate_ne target nid (Ne.symm hEq)]; exact hT' nid
+    · by_cases hEq : nid.toNat = target.toNat
+      · rcases idx_toNat_eq nid target hEq with ⟨rfl, rfl⟩
+        rw [lookup_hupdate_same] at hM; exact (hSubV vp hM).2.1
+      · rw [lookup_hupdate_ne target nid (Ne.symm hEq)] at hM; exact hPh' nid vp hM
+    · by_cases hEq : nid.toNat = target.toNat
+      · rcases idx_toNat_eq nid target hEq with ⟨rfl, rfl⟩
+        rw [lookup_hupdate_same] at hM
+        rw [hTargetNat]; exact consGt_of_consGe_succ vp.seq (hSubV vp hM).2.2
+      · rw [lookup_hupdate_ne target nid (Ne.symm hEq)] at hM; exact hDag' nid vp hM
+    · by_cases hEq : nid.toNat = target.toNat
+      · rcases idx_toNat_eq nid target hEq with ⟨rfl, rfl⟩
+        rw [lookup_hupdate_same] at hM; exact (hSubV vp hM).1
+      · rw [lookup_hupdate_ne target nid (Ne.symm hEq)] at hM
+        exact hElim' nid (by omega) vp hM
+    · by_cases hEq : nid.toNat = target.toNat
+      · rcases idx_toNat_eq nid target hEq with ⟨rfl, rfl⟩
+        rw [lookup_hupdate_same]; exact hSubNil (hNil' target hNil)
+      · rw [lookup_hupdate_ne target nid (Ne.symm hEq)]; exact hNil' nid hNil
 
 -- ---------------------------------------------------------------------------
--- 4. Typed Normalization Invariant (`norm_typed`)
+-- 5. Typed Normalization Invariant (`norm_typed`)
 -- ---------------------------------------------------------------------------
 
 def EnvTyped (st : OpenState arr Tok Payload) (ph : NTPred st.ntSig)
@@ -607,8 +1395,9 @@ structure NormTypedPostData
     (k : Nat) (ph' : NTPred res.st.ntSig)
     (ntT' : NTTypeMap Tok res.st.ntSig) (lpT' : LoopTypeMap Tok res.st.loopSig) : Prop where
   hShift          : ShiftRen k res.ren
-  hTyped          : StateTyped res.st ntT' lpT'
+  hTyped          : StateTyped res.st ph' ntT' lpT'
   phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
+  phFresh         : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, res.ren old = nid
   ntTpPres        : ∀ {r} (nid : Idx st.ntSig r), TpEquiv (ntT'.get (res.ren nid)) (ntT.get nid)
   ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
     (HList.lookup nid st.nts).vars = [] → (HList.lookup (res.ren nid) res.st.nts).vars = []
@@ -633,8 +1422,9 @@ structure NormRecTypedPostData
     (k : Nat) (ph' : NTPred res.st.ntSig)
     (ntT' : NTTypeMap Tok res.st.ntSig) (lpT' : LoopTypeMap Tok res.st.loopSig) : Prop where
   hShift          : ShiftRen k res.ren
-  hTyped          : StateTyped res.st ntT' lpT'
+  hTyped          : StateTyped res.st ph' ntT' lpT'
   phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (res.ren nid) = ph.get nid
+  phFresh         : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, res.ren old = nid
   ntTpPres        : ∀ {r} (nid : Idx st.ntSig r), TpEquiv (ntT'.get (res.ren nid)) (ntT.get nid)
   ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
     (HList.lookup nid st.nts).vars = [] → (HList.lookup (res.ren nid) res.st.nts).vars = []
@@ -714,52 +1504,19 @@ private def allocLoopTypeMap (st : OpenState arr Tok Payload) (lpT : LoopTypeMap
     allocLoopTypeMap (DGNFNorm.freshNT st (OpenNTDef.empty (r := α))).st lpT rest
 
 private theorem allocPlaceholders_stateTyped
-    {st : OpenState arr Tok Payload} {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) :
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
+    {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
+    (hSt : StateTyped st ph ntT lpT) :
     {recs : List Type} → (tps : CtxTp Tok recs) →
-    StateTyped (DGNFNorm.allocPlaceholders st recs).st (allocNTTypeMap st ntT tps) (allocLoopTypeMap st lpT recs)
+    StateTyped (DGNFNorm.allocPlaceholders st recs).st
+      (allocPh st ph recs) (allocNTTypeMap st ntT tps) (allocLoopTypeMap st lpT recs)
   | [], .nil => hSt
   | α :: _, .cons tp tps => by
-    simp only [DGNFNorm.allocPlaceholders, allocNTTypeMap, allocLoopTypeMap]
-    have hStep := freshNT_stateTyped st ntT lpT hSt (OpenNTDef.empty (r := α)) tp
-      (fun h => by simp [OpenNTDef.empty] at h) (prodsWellTyped_empty ntT lpT tp)
+    simp only [DGNFNorm.allocPlaceholders, allocPh, allocNTTypeMap, allocLoopTypeMap]
+    have hStep := freshNT_stateTyped st ph ntT lpT hSt (OpenNTDef.empty (r := α)) true tp
+      (fun h => by simp [OpenNTDef.empty] at h) (fun h => by simp [OpenNTDef.empty] at h)
+      (prodsWellTyped_empty ntT lpT tp) (fun _ h => by cases h)
     exact allocPlaceholders_stateTyped hStep tps
-
-/-- Helper: appending a suffix `sfx` to every `TermProd` and `VarProd` of a well-typed NT. -/
-private theorem prodsWellTyped_append_suffix [Action arr]
-    {ntSig loopSig : List Type}
-    (ntT : NTTypeMap Tok ntSig) (lpT : LoopTypeMap Tok loopSig)
-    {r r' : Type} {terms : List (TermProd ntSig loopSig arr Tok Payload r)}
-    {vars : List (VarProd ntSig loopSig arr r)} {b1 b2 : Tp Tok}
-    (hP : ProdsWellTyped ntT lpT terms vars b1)
-    (sfx : NTSeq ntSig loopSig arr r r')
-    (hSfxV : seqValid ntT lpT b1 sfx)
-    (hSfxLe : TpLe (seqEndTp ntT lpT b1 sfx) b2) :
-    ProdsWellTyped ntT lpT
-      (terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq sfx⟩)
-      (vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq sfx⟩)
-      b2 := by
-  refine { termsNodup := ?_, termsValid := ?_, varsValid := ?_, termsVarsDisj := ?_, varsPairwiseDisj := ?_ }
-  · have hEq : (terms.map fun tp => (⟨tp.tok, NTSeq.append tp.seq sfx⟩ : TermProd _ _ _ _ _ _)).map (·.tok) =
-        terms.map (·.tok) := by rw [List.map_map]; rfl
-    rw [hEq]; exact hP.termsNodup
-  · intro tp hM
-    rcases List.mem_map.mp hM with ⟨tp0, hM0, rfl⟩
-    have ⟨hV0, hLe0⟩ := hP.termsValid tp0 hM0
-    have ⟨hVS, hLeS⟩ := seqValid_of_le ntT lpT sfx hLe0 hSfxV
-    have ⟨hVA, hEqA⟩ := seqValid_append ntT lpT tp0.seq sfx hV0 hVS
-    exact ⟨hVA, by rw [hEqA]; exact tpLe_trans hLeS hSfxLe⟩
-  · intro vp hM
-    rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
-    have ⟨hV0, hLe0⟩ := hP.varsValid vp0 hM0
-    have ⟨hVS, hLeS⟩ := seqValid_of_le ntT lpT sfx hLe0 hSfxV
-    have ⟨hVA, hEqA⟩ := seqValid_append ntT lpT vp0.seq sfx hV0 hVS
-    exact ⟨hVA, by rw [hEqA]; exact tpLe_trans hLeS hSfxLe⟩
-  · intro tp hMt vp hMv
-    rcases List.mem_map.mp hMt with ⟨tp0, hMt0, rfl⟩
-    rcases List.mem_map.mp hMv with ⟨vp0, hMv0, rfl⟩
-    exact hP.termsVarsDisj tp0 hMt0 vp0 hMv0
-  · exact List.pairwise_map.mpr (hP.varsPairwiseDisj.imp fun hDisj => hDisj)
 
 /-- Reusable monotonic typed state-extension invariant from `(st, ph, ntT, lpT)` to
     `(st', ph', ntT', lpT')`, mirroring `StateExt` in `NormPost.lean`. -/
@@ -769,8 +1526,9 @@ private structure TypedStateExt
     (ph' : NTPred st'.ntSig) (ntT' : NTTypeMap Tok st'.ntSig) (lpT' : LoopTypeMap Tok st'.loopSig)
     (k : Nat) (ren : Ren st.ntSig st'.ntSig) : Prop where
   hShift          : ShiftRen k ren
-  hTyped          : StateTyped st' ntT' lpT'
+  hTyped          : StateTyped st' ph' ntT' lpT'
   phPres          : ∀ {r} (nid : Idx st.ntSig r), ph'.get (ren nid) = ph.get nid
+  phFresh         : ∀ {r} (nid : Idx st'.ntSig r), ph'.get nid = true → ∃ old : Idx st.ntSig r, ren old = nid
   ntTpPres        : ∀ {r} (nid : Idx st.ntSig r), TpEquiv (ntT'.get (ren nid)) (ntT.get nid)
   ntVarsEmptyPres : ∀ {r} (nid : Idx st.ntSig r),
     (HList.lookup nid st.nts).vars = [] → (HList.lookup (ren nid) st'.nts).vars = []
@@ -778,9 +1536,9 @@ private structure TypedStateExt
 private theorem TypedStateExt.refl
     {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) :
+    (hSt : StateTyped st ph ntT lpT) :
     TypedStateExt st st ph ntT lpT ph ntT lpT 0 Ren.id :=
-  ⟨shiftRen_id, hSt, fun _ => rfl, fun _ => tpEquiv_refl _, fun _ h => h⟩
+  ⟨shiftRen_id, hSt, fun _ => rfl, fun nid _ => ⟨nid, rfl⟩, fun _ => tpEquiv_refl _, fun _ h => h⟩
 
 private theorem TypedStateExt.comp
     {st st1 st2 : OpenState arr Tok Payload}
@@ -793,6 +1551,11 @@ private theorem TypedStateExt.comp
     TypedStateExt st st2 ph ntT lpT ph2 ntT2 lpT2 (k1 + k2) (Ren.comp ren2 ren1) :=
   ⟨shiftRen_comp e1.hShift e2.hShift, e2.hTyped,
    fun nid => (e2.phPres (ren1 nid)).trans (e1.phPres nid),
+   fun nid hP => by
+     rcases e2.phFresh nid hP with ⟨old1, rfl⟩
+     have hP1 : ph1.get old1 = true := (e2.phPres old1).symm.trans hP
+     rcases e1.phFresh old1 hP1 with ⟨old0, rfl⟩
+     exact ⟨old0, rfl⟩,
    fun nid => tpEquiv_trans (e2.ntTpPres (ren1 nid)) (e1.ntTpPres nid),
    fun nid hE => e2.ntVarsEmptyPres (ren1 nid) (e1.ntVarsEmptyPres nid hE)⟩
 
@@ -803,10 +1566,11 @@ private theorem TypedStateExt.thenFreshLoop
     {k : Nat} {ren : Ren st.ntSig stMid.ntSig}
     (ext : TypedStateExt st stMid ph ntT lpT phMid ntTMid lpTMid k ren) {acc : Type}
     (defLoop : OpenLoopDef stMid.ntSig stMid.loopSig arr Tok Payload acc) (tpB : Tp Tok)
-    (hProds : ProdsWellTyped ntTMid lpTMid defLoop.terms defLoop.vars tpB) :
+    (hProds : ProdsWellTyped ntTMid lpTMid defLoop.terms defLoop.vars tpB)
+    (hVarsPh : ∀ vp ∈ defLoop.vars, phMid.get vp.varId = true) :
     TypedStateExt st (freshLoopState stMid defLoop) ph ntT lpT phMid ntTMid (lpTMid.weaken tpB) k ren :=
-  ⟨ext.hShift, freshLoop_stateTyped stMid ntTMid lpTMid ext.hTyped defLoop tpB hProds,
-   ext.phPres, ext.ntTpPres,
+  ⟨ext.hShift, freshLoop_stateTyped stMid phMid ntTMid lpTMid ext.hTyped defLoop tpB hProds hVarsPh,
+   ext.phPres, ext.phFresh, ext.ntTpPres,
    fun nid hE => freshLoop_ntVarsEmpty_pres stMid defLoop (ren nid) (ext.ntVarsEmptyPres nid hE)⟩
 
 private theorem NormTypedPostData.toTypedExt
@@ -818,7 +1582,7 @@ private theorem NormTypedPostData.toTypedExt
     {ntT' : NTTypeMap Tok res.st.ntSig} {lpT' : LoopTypeMap Tok res.st.loopSig}
     (h : NormTypedPostData st ph ntT lpT tp res k ph' ntT' lpT') :
     TypedStateExt st res.st ph ntT lpT ph' ntT' lpT' k res.ren :=
-  ⟨h.hShift, h.hTyped, h.phPres, h.ntTpPres, h.ntVarsEmptyPres⟩
+  ⟨h.hShift, h.hTyped, h.phPres, h.phFresh, h.ntTpPres, h.ntVarsEmptyPres⟩
 
 /-- Assemble a `NormTypedPost` for any `TypedStateExt` followed by `DGNFNorm.freshNT`. -/
 private theorem TypedStateExt.mkFreshNT
@@ -829,14 +1593,23 @@ private theorem TypedStateExt.mkFreshNT
     (ext : TypedStateExt st stMid ph ntT lpT phMid ntTMid lpTMid k ren)
     {α : Type} (defNew : OpenNTDef stMid.ntSig stMid.loopSig arr Tok Payload α) (tp : Tp Tok)
     (hEps : defNew.eps.isSome = true → tp.nullable = true)
+    (hEpsNoNull : defNew.eps.isSome = true → ∀ vp ∈ defNew.vars,
+      (seqEndTp ntTMid lpTMid (ntTMid.get vp.varId) vp.seq).nullable = false)
     (hProds : ProdsWellTyped ntTMid lpTMid defNew.terms defNew.vars tp)
+    (hVarsPh : ∀ vp ∈ defNew.vars, phMid.get vp.varId = true)
     (hGuard : tp.guarded = true → defNew.vars = []) :
     let sNew := DGNFNorm.freshNT stMid defNew
     NormTypedPost st ph ntT lpT tp ⟨sNew.st, Ren.comp sNew.ren ren, sNew.val⟩ :=
   ⟨k + 1, phMid.weaken false, ntTMid.weaken tp, lpTMid,
     { hShift := shiftRen_comp ext.hShift shiftRen_weaken
-      hTyped := freshNT_stateTyped stMid ntTMid lpTMid ext.hTyped defNew tp hEps hProds
+      hTyped := freshNT_stateTyped stMid phMid ntTMid lpTMid ext.hTyped defNew false tp hEps hEpsNoNull hProds hVarsPh
       phPres := fun nid => ext.phPres nid
+      phFresh := fun nid hP => by
+        cases nid with
+        | here => cases hP
+        | there nid' =>
+          rcases ext.phFresh nid' hP with ⟨old, rfl⟩
+          exact ⟨old, rfl⟩
       ntTpPres := fun nid => ext.ntTpPres nid
       ntVarsEmptyPres := fun nid hE =>
         freshNT_ntVarsEmpty_pres stMid defNew (ren nid) (ext.ntVarsEmptyPres nid hE)
@@ -845,22 +1618,22 @@ private theorem TypedStateExt.mkFreshNT
       valGuarded := fun hGu => by
         simp [DGNFNorm.freshNT, lookup_here, OpenNTDef.rename, hGuard hGu] }⟩
 
-/-- Special case of `TypedStateExt.mkFreshNT` for empty-productions leaf rules (`.eps`, `.bot`,
-    empty `.seq`, empty `.foldL`, empty `.foldL1`). -/
+/-- Special case of `TypedStateExt.mkFreshNT` for empty-productions leaf rules. -/
 private theorem mkFreshNTTyped_empty
     {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT)
+    (hSt : StateTyped st ph ntT lpT)
     {α : Type} (eps : Option (arr Unit α)) (tp : Tp Tok)
     (hEps : eps.isSome = true → tp.nullable = true) :
     NormTypedPost st ph ntT lpT tp (DGNFNorm.freshNT st ⟨none, [], [], eps⟩) :=
   (TypedStateExt.refl hSt).mkFreshNT ⟨none, [], [], eps⟩ tp hEps
-    (prodsWellTyped_empty ntT lpT tp) (fun _ => rfl)
+    (fun _ _ h => by cases h) (prodsWellTyped_empty ntT lpT tp)
+    (fun _ h => by cases h) (fun _ => rfl)
 
 mutual
-/-- Typed normalization preservation (`flap` Lemma C / Appendix C):
-    normalizing any `AnnChecked` grammar preserves `StateTyped` (pairwise distinct head tokens
-    and valid separable `NTSeq`s on every NT and loop). -/
+/-- Typed normalization preservation (`flap` Lemma C / Appendix C, extended to full LL(1)):
+    normalizing any `AnnChecked` grammar preserves `StateTyped` (pairwise distinct head tokens,
+    valid LL(1)-separable `NTSeq`s, placeholder tracking, and DAG ordering). -/
 theorem norm_typed [Action arr] :
     {ctx : List Type} → {Γ : CtxTp Tok ctx} →
     {α : Type} → {g : Grammar arr Tok Payload ctx α} →
@@ -869,19 +1642,20 @@ theorem norm_typed [Action arr] :
     (st : OpenState arr Tok Payload) → (ph : NTPred st.ntSig) →
     (ntT : NTTypeMap Tok st.ntSig) → (lpT : LoopTypeMap Tok st.loopSig) →
     (env : NormEnv st.ntSig ctx) →
-    StateTyped st ntT lpT → EnvTyped st ph ntT Γ env →
+    StateTyped st ph ntT lpT → EnvTyped st ph ntT Γ env →
     NormTypedPost st ph ntT lpT a.tp (DGNFNorm.norm st env a)
   | _, _, _, _, _, .eps (v := v), st, ph, ntT, lpT, _, hSt, _ =>
     mkFreshNTTyped_empty hSt (some v) Tp.tEps (fun _ => rfl)
   | _, _, _, _, _, .tok (t := t), st, ph, ntT, lpT, _, hSt, _ =>
     (TypedStateExt.refl hSt).mkFreshNT ⟨none, [⟨t, .nil⟩], [], none⟩ (Tp.tTok t)
-      (fun h => by cases h)
+      (fun h => by cases h) (fun h => by cases h)
       { termsNodup := by simp
         termsValid := fun tp hM => by simp only [List.mem_singleton] at hM; subst hM; exact ⟨trivial, tpLe_refl _⟩
         varsValid := fun _ h => by cases h
         termsVarsDisj := fun _ _ _ h => by cases h
-        varsPairwiseDisj := List.Pairwise.nil }
-      (fun _ => rfl)
+        varsPairwiseDisj := List.Pairwise.nil
+        varsAtMostOneNull := List.Pairwise.nil }
+      (fun _ h => by cases h) (fun _ => rfl)
   | _, _, _, _, _, .bot, st, ph, ntT, lpT, _, hSt, _ =>
     mkFreshNTTyped_empty hSt none Tp.tBot (fun h => by cases h)
   | _, Γ, _, _, _, .map (f := f) (a := a) hG, st, ph, ntT, lpT, env, hSt, hEnv => by
@@ -889,18 +1663,24 @@ theorem norm_typed [Action arr] :
     let s1 := DGNFNorm.norm st env a
     rcases norm_typed hG st ph ntT lpT env hSt hEnv with ⟨k1, ph1, ntT1, lpT1, h1⟩
     let d1 := HList.lookup s1.val s1.st.nts
+    have ⟨hE1, hEN1, hP1⟩ := h1.hTyped.ntsTyped s1.val
     exact h1.toTypedExt.mkFreshNT
       ⟨d1.label,
        d1.terms.map fun p => ⟨p.tok, NTSeq.append p.seq (.map f .nil)⟩,
        d1.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.map f .nil)⟩,
        d1.eps.map (Action.actComp f)⟩ a.tp
-      (fun hE => by
+      (fun hE => by simp only [Option.isSome_map] at hE; exact h1.valTpEquiv.1.null (hE1 hE))
+      (fun hE vp hM => by
         simp only [Option.isSome_map] at hE
-        exact h1.valTpEquiv.1.null ((h1.hTyped.ntsTyped s1.val).1 hE))
-      (prodsWellTyped_append_suffix ntT1 lpT1 (h1.hTyped.ntsTyped s1.val).2
-        (.map f .nil) trivial h1.valTpEquiv.1)
+        rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+        rw [(seqValid_append ntT1 lpT1 vp0.seq (.map f .nil) (hP1.varsValid vp0 hM0).1 trivial).2]
+        exact hEN1 hE vp0 hM0)
+      (prodsWellTyped_append_suffix ntT1 lpT1 hP1 (.map f .nil) trivial h1.valTpEquiv.1)
+      (fun vp hM => by
+        rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+        exact h1.hTyped.ntVarsArePh s1.val vp0 hM0)
       (fun hGu => by have hD1 : d1.vars = [] := h1.valGuarded hGu; simp [hD1])
-  | _, Γ, _, _, _, .seq (a1 := a1) (a2 := a2) h1Ann h2Ann hSep, st, ph, ntT, lpT, env, hSt, hEnv => by
+  | _, Γ, _, _, _, .seq (α := α1) (β := β1) (a1 := a1) (a2 := a2) h1Ann h2Ann hSep, st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm]
     cases hEmp : Tp.isEmptyType a1.tp || Tp.isEmptyType a2.tp with
     | true =>
@@ -908,6 +1688,7 @@ theorem norm_typed [Action arr] :
       exact mkFreshNTTyped_empty hSt none (Tp.tConcat a1.tp a2.tp) (fun h => by cases h)
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
+      have hEmp1 : Tp.isEmptyType a1.tp = false := by cases h : Tp.isEmptyType a1.tp <;> simp [h] at hEmp ⊢
       have hEmp2 : Tp.isEmptyType a2.tp = false := by cases h : Tp.isEmptyType a2.tp <;> simp [h] at hEmp ⊢
       let s1 := DGNFNorm.norm st env a1
       rcases norm_typed h1Ann st ph ntT lpT env hSt hEnv with ⟨k1, ph1, ntT1, lpT1, h1⟩
@@ -915,22 +1696,139 @@ theorem norm_typed [Action arr] :
       let s2 := DGNFNorm.norm s1.st env1 a2
       rcases norm_typed h2Ann s1.st ph1 ntT1 lpT1 env1 h1.hTyped (envTyped_lift hEnv h1) with
         ⟨k2, ph2, ntT2, lpT2, h2⟩
-      let n1 := s2.ren s1.val; let n2 := s2.val; let d1 := HList.lookup n1 s2.st.nts
+      let n1 := s2.ren s1.val; let n2 := s2.val
+      let d1 := HList.lookup n1 s2.st.nts; let d2 := HList.lookup n2 s2.st.nts
       have hN1Eq : TpEquiv (ntT2.get n1) a1.tp := tpEquiv_trans (h2.ntTpPres s1.val) h1.valTpEquiv
-      exact (h1.toTypedExt.comp h2.toTypedExt).mkFreshNT
-        ⟨d1.label,
-         d1.terms.map fun p => ⟨p.tok, NTSeq.append p.seq (.cons n2 .nil)⟩,
-         d1.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.cons n2 .nil)⟩,
-         none⟩ (Tp.tConcat a1.tp a2.tp)
-        (fun h => by cases h)
-        (prodsWellTyped_append_suffix ntT2 lpT2 (h2.hTyped.ntsTyped n1).2 (.cons n2 .nil)
-          ⟨tpLe_not_isEmpty_of_left h2.valTpEquiv.2 hEmp2,
-           tpLe_separable_left hN1Eq.1 (tpLe_separable_right h2.valTpEquiv.1 hSep), trivial⟩
-          (tpLe_tConcat hN1Eq.1 h2.valTpEquiv.1))
-        (fun hGu => by
-          have hG1 : a1.tp.guarded = true := by unfold Tp.tConcat at hGu; split at hGu <;> exact hGu
-          have hD1 : d1.vars = [] := h2.ntVarsEmptyPres s1.val (h1.valGuarded hG1)
-          simp [hD1])
+      have ⟨hE1, hEN1, hP1⟩ := h2.hTyped.ntsTyped n1
+      have ⟨hE2, hEN2, hP2⟩ := h2.hTyped.ntsTyped n2
+      have hConsValid : seqValid ntT2 lpT2 (ntT2.get n1) (.cons n2 .nil : NTSeq _ _ arr α1 (α1 × β1)) := by
+        dsimp only [seqValid]
+        exact ⟨tpLe_not_isEmpty_of_left h2.valTpEquiv.2 hEmp2,
+               tpLe_seqSeparable_left hN1Eq.1 (tpLe_seqSeparable_right h2.valTpEquiv.1 hSep), trivial⟩
+      have hPSeq := prodsWellTyped_append_suffix ntT2 lpT2 hP1 (.cons n2 .nil) hConsValid
+        (tpLe_tConcat hN1Eq.1 h2.valTpEquiv.1)
+      have hGuSplit : (Tp.tConcat a1.tp a2.tp).guarded = true →
+          a1.tp.guarded = true ∧ (a1.tp.nullable = false ∨ a2.tp.guarded = true) := by
+        intro hGu
+        simp only [Tp.tConcat, hEmp1, hEmp2, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
+          Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hGu
+        exact hGu
+      refine (h1.toTypedExt.comp h2.toTypedExt).mkFreshNT
+        (DGNFNorm.mkSeqDef d1 n2 d2) (Tp.tConcat a1.tp a2.tp) ?_ ?_ ?_ ?_ ?_
+      · intro hE
+        dsimp only [DGNFNorm.mkSeqDef] at hE
+        cases hDE1 : d1.eps with
+        | none => simp [hDE1] at hE
+        | some e1 =>
+          simp only [hDE1, Option.isSome_map] at hE
+          have hD1Eps : (HList.lookup n1 s2.st.nts).eps.isSome = true := by
+            change d1.eps.isSome = true; rw [hDE1]; rfl
+          have hN1 : a1.tp.nullable = true := hN1Eq.1.null (hE1 hD1Eps)
+          have hN2 : a2.tp.nullable = true := h2.valTpEquiv.1.null (hE2 hE)
+          simp [Tp.tConcat, hEmp1, hEmp2, hN1, hN2]
+      · intro hE vp hM
+        dsimp only [DGNFNorm.mkSeqDef] at hE hM
+        cases hDE1 : d1.eps with
+        | none => simp [hDE1] at hE
+        | some e1 =>
+          simp only [hDE1, Option.isSome_map] at hE hM
+          have hD1Eps : (HList.lookup n1 s2.st.nts).eps.isSome = true := by
+            change d1.eps.isSome = true; rw [hDE1]; rfl
+          rcases List.mem_append.mp hM with hm1 | hm2
+          · rcases List.mem_map.mp hm1 with ⟨vp0, hM0, rfl⟩
+            have ⟨hV0, hLe0⟩ := hP1.varsValid vp0 hM0
+            have hVS := (seqValid_of_le ntT2 lpT2 (.cons n2 .nil) hLe0 hConsValid).1
+            rw [(seqValid_append ntT2 lpT2 vp0.seq (.cons n2 .nil) hV0 hVS).2]
+            exact (seqEndTp_not_null_first ntT2 lpT2 (.cons n2 .nil) (hEN1 hD1Eps vp0 hM0) hVS).1
+          · rcases List.mem_map.mp hm2 with ⟨vp0, hM0, rfl⟩
+            let pairAct : arr β1 (α1 × β1) := Action.actPair (Action.actConst e1) Action.actId
+            rw [(seqValid_append ntT2 lpT2 vp0.seq (.map pairAct .nil) (hP2.varsValid vp0 hM0).1 trivial).2]
+            exact hEN2 hE vp0 hM0
+      · dsimp only [DGNFNorm.mkSeqDef]
+        cases hDE1 : d1.eps with
+        | none => exact hPSeq
+        | some e1 =>
+          have hD1Eps : (HList.lookup n1 s2.st.nts).eps.isSome = true := by
+            change d1.eps.isSome = true; rw [hDE1]; rfl
+          have hA1N : a1.tp.nullable = true := hN1Eq.1.null (hE1 hD1Eps)
+          have hDisj12 := Tp.seqSeparable_disjoint_first_of_nullable hSep hA1N
+          let pairAct : arr β1 (α1 × β1) := Action.actPair (Action.actConst e1) Action.actId
+          have hPEps : ProdsWellTyped ntT2 lpT2
+              (d2.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq (.map pairAct .nil)⟩)
+              (d2.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.map pairAct .nil)⟩)
+              (Tp.tConcat a1.tp a2.tp) :=
+            prodsWellTyped_append_suffix ntT2 lpT2 hP2 (.map pairAct .nil) trivial
+              (tpLe_trans h2.valTpEquiv.1 (tpLe_right_tConcat_of_nullable hA1N hEmp2))
+          have hT1InA1 : ∀ tp ∈ d1.terms.map (fun tp => (⟨tp.tok, NTSeq.append tp.seq (.cons n2 .nil)⟩ : TermProd _ _ _ _ _ _)),
+              TokSet.mem tp.tok a1.tp.first = true := by
+            intro tp hm; rcases List.mem_map.mp hm with ⟨tp0, hm0, rfl⟩
+            exact hN1Eq.1.first tp0.tok (prodsWellTyped_term_mem_first hP1 hm0)
+          have hT2InA2 : ∀ tp ∈ d2.terms.map (fun tp => (⟨tp.tok, NTSeq.append tp.seq (.map pairAct .nil)⟩ : TermProd _ _ _ _ _ _)),
+              TokSet.mem tp.tok a2.tp.first = true := by
+            intro tp hm; rcases List.mem_map.mp hm with ⟨tp0, hm0, rfl⟩
+            exact h2.valTpEquiv.1.first tp0.tok (prodsWellTyped_term_mem_first hP2 hm0)
+          have hV1NoNull : ∀ vp ∈ d1.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.cons n2 .nil)⟩ : VarProd _ _ _ _)),
+              (seqEndTp ntT2 lpT2 (ntT2.get vp.varId) vp.seq).nullable = false := by
+            intro vp hm; rcases List.mem_map.mp hm with ⟨vp0, hm0, rfl⟩
+            have ⟨hV0, hLe0⟩ := hP1.varsValid vp0 hm0
+            have hVS := (seqValid_of_le ntT2 lpT2 (.cons n2 .nil) hLe0 hConsValid).1
+            rw [(seqValid_append ntT2 lpT2 vp0.seq (.cons n2 .nil) hV0 hVS).2]
+            exact (seqEndTp_not_null_first ntT2 lpT2 (.cons n2 .nil) (hEN1 hD1Eps vp0 hm0) hVS).1
+          have hV1InA1 : ∀ vp ∈ d1.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.cons n2 .nil)⟩ : VarProd _ _ _ _)),
+              ∀ t, TokSet.mem t (seqEndTp ntT2 lpT2 (ntT2.get vp.varId) vp.seq).first = true →
+                   TokSet.mem t a1.tp.first = true := by
+            intro vp hm t ht; rcases List.mem_map.mp hm with ⟨vp0, hm0, rfl⟩
+            have ⟨hV0, hLe0⟩ := hP1.varsValid vp0 hm0
+            have hVS := (seqValid_of_le ntT2 lpT2 (.cons n2 .nil) hLe0 hConsValid).1
+            rw [(seqValid_append ntT2 lpT2 vp0.seq (.cons n2 .nil) hV0 hVS).2] at ht
+            rw [(seqEndTp_not_null_first ntT2 lpT2 (.cons n2 .nil) (hEN1 hD1Eps vp0 hm0) hVS).2 t] at ht
+            exact hN1Eq.1.first t (hLe0.first t ht)
+          have hV2InA2 : ∀ vp ∈ d2.vars.map (fun vp => (⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.map pairAct .nil)⟩ : VarProd _ _ _ _)),
+              ∀ t, TokSet.mem t (seqEndTp ntT2 lpT2 (ntT2.get vp.varId) vp.seq).first = true →
+                   TokSet.mem t a2.tp.first = true := by
+            intro vp hm t ht; rcases List.mem_map.mp hm with ⟨vp0, hm0, rfl⟩
+            have ⟨hV0, hLe0⟩ := hP2.varsValid vp0 hm0
+            rw [(seqValid_append ntT2 lpT2 vp0.seq (.map pairAct .nil) hV0 trivial).2] at ht
+            exact h2.valTpEquiv.1.first t (hLe0.first t ht)
+          exact prodsWellTyped_merge hPSeq hPEps
+            (fun tp1 h1 tp2 h2 hEq => hDisj12 tp1.tok ⟨hT1InA1 tp1 h1, hEq ▸ hT2InA2 tp2 h2⟩)
+            (fun tp1 h1 vp2 h2 => by
+              cases hm : TokSet.mem tp1.tok (seqEndTp ntT2 lpT2 (ntT2.get vp2.varId) vp2.seq).first with
+              | false => rfl
+              | true => exact False.elim (hDisj12 tp1.tok ⟨hT1InA1 tp1 h1, hV2InA2 vp2 h2 tp1.tok hm⟩))
+            (fun tp2 h2 vp1 h1 => by
+              cases hm : TokSet.mem tp2.tok (seqEndTp ntT2 lpT2 (ntT2.get vp1.varId) vp1.seq).first with
+              | false => rfl
+              | true => exact False.elim (hDisj12 tp2.tok ⟨hV1InA1 vp1 h1 tp2.tok hm, hT2InA2 tp2 h2⟩))
+            (fun vp1 h1 vp2 h2 t ht1 ht2 => hDisj12 t ⟨hV1InA1 vp1 h1 t ht1, hV2InA2 vp2 h2 t ht2⟩)
+            (fun vp1 h1 _ _ hN1 _ => by rw [hV1NoNull vp1 h1] at hN1; cases hN1)
+      · intro vp hM
+        dsimp only [DGNFNorm.mkSeqDef] at hM
+        cases hDE1 : d1.eps with
+        | none =>
+          simp only [hDE1] at hM
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact h2.hTyped.ntVarsArePh n1 vp0 hM0
+        | some e1 =>
+          simp only [hDE1] at hM
+          rcases List.mem_append.mp hM with hm1 | hm2
+          · rcases List.mem_map.mp hm1 with ⟨vp0, hM0, rfl⟩
+            exact h2.hTyped.ntVarsArePh n1 vp0 hM0
+          · rcases List.mem_map.mp hm2 with ⟨vp0, hM0, rfl⟩
+            exact h2.hTyped.ntVarsArePh n2 vp0 hM0
+      · intro hGu
+        have ⟨hG1, hN1orG2⟩ := hGuSplit hGu
+        have hD1 : d1.vars = [] := h2.ntVarsEmptyPres s1.val (h1.valGuarded hG1)
+        dsimp only [DGNFNorm.mkSeqDef]
+        cases hDE1 : d1.eps with
+        | none => simp [hD1]
+        | some e1 =>
+          have hD1Eps : (HList.lookup n1 s2.st.nts).eps.isSome = true := by
+            change d1.eps.isSome = true; rw [hDE1]; rfl
+          have hA1N : a1.tp.nullable = true := hN1Eq.1.null (hE1 hD1Eps)
+          have hG2 : a2.tp.guarded = true := hN1orG2.resolve_left (by simp [hA1N])
+          have hD2 : d2.vars = [] := h2.valGuarded hG2
+          simp [hD1, hD2]
   | _, Γ, _, _, _, .alt (a1 := a1) (a2 := a2) h1Ann h2Ann hApart, st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm, AnnGrammar.tp]
     let s1 := DGNFNorm.norm st env a1
@@ -942,43 +1840,53 @@ theorem norm_typed [Action arr] :
     let n1 := s2.ren s1.val; let n2 := s2.val
     let d1 := HList.lookup n1 s2.st.nts; let d2 := HList.lookup n2 s2.st.nts
     have hN1Eq : TpEquiv (ntT2.get n1) a1.tp := tpEquiv_trans (h2.ntTpPres s1.val) h1.valTpEquiv
-    have hP1 := prodsWellTyped_mono_bound hN1Eq.1 (h2.hTyped.ntsTyped n1).2
-    have hP2 := prodsWellTyped_mono_bound h2.valTpEquiv.1 (h2.hTyped.ntsTyped n2).2
+    have ⟨hE1, hEN1, hP1raw⟩ := h2.hTyped.ntsTyped n1
+    have ⟨hE2, hEN2, hP2raw⟩ := h2.hTyped.ntsTyped n2
+    have hP1 := prodsWellTyped_mono_bound hN1Eq.1 hP1raw
+    have hP2 := prodsWellTyped_mono_bound h2.valTpEquiv.1 hP2raw
     have hDisj12 := Tp.apart_disjoint_first hApart
+    have hNoBothNull := Tp.apart_not_both_nullable hApart
     refine (h1.toTypedExt.comp h2.toTypedExt).mkFreshNT
       ⟨none, d1.terms ++ d2.terms, d1.vars ++ d2.vars, d1.eps.orElse (fun _ => d2.eps)⟩
       (Tp.tDisj a1.tp a2.tp)
       (fun hE => by
-        rcases (option_orElse_isSome _ _).mp hE with hE1 | hE2
-        · exact (tpLe_tDisj_left a1.tp a2.tp).null (hN1Eq.1.null ((h2.hTyped.ntsTyped n1).1 hE1))
-        · exact (tpLe_tDisj_right a1.tp a2.tp).null (h2.valTpEquiv.1.null ((h2.hTyped.ntsTyped n2).1 hE2)))
-      { termsNodup := by
-          rw [List.map_append]
-          apply list_nodup_append_of_disj hP1.termsNodup hP2.termsNodup
-          intro tok h1m h2m
-          rcases List.mem_map.mp h1m with ⟨tp1, ht1, rfl⟩
-          rcases List.mem_map.mp h2m with ⟨tp2, ht2, hEq⟩
-          exact hDisj12 tp1.tok ⟨prodsWellTyped_term_mem_first hP1 ht1,
-            hEq ▸ prodsWellTyped_term_mem_first hP2 ht2⟩
-        termsValid := fun tp hM => (List.mem_append.mp hM).elim
-          (fun h => ⟨(hP1.termsValid tp h).1, tpLe_trans (hP1.termsValid tp h).2 (tpLe_tDisj_left _ _)⟩)
-          (fun h => ⟨(hP2.termsValid tp h).1, tpLe_trans (hP2.termsValid tp h).2 (tpLe_tDisj_right _ _)⟩)
-        varsValid := fun vp hM => (List.mem_append.mp hM).elim
-          (fun h => ⟨(hP1.varsValid vp h).1, tpLe_trans (hP1.varsValid vp h).2 (tpLe_tDisj_left _ _)⟩)
-          (fun h => ⟨(hP2.varsValid vp h).1, tpLe_trans (hP2.varsValid vp h).2 (tpLe_tDisj_right _ _)⟩)
-        termsVarsDisj := fun tp hMt vp hMv => by
-          rcases List.mem_append.mp hMt with ht1 | ht2 <;> rcases List.mem_append.mp hMv with hv1 | hv2
-          · exact hP1.termsVarsDisj tp ht1 vp hv1
-          · cases hMem : TokSet.mem tp.tok (ntT2.get vp.varId).first with
+        rcases (option_orElse_isSome _ _).mp hE with h1e | h2e
+        · exact (tpLe_tDisj_left a1.tp a2.tp).null (hN1Eq.1.null (hE1 h1e))
+        · exact (tpLe_tDisj_right a1.tp a2.tp).null (h2.valTpEquiv.1.null (hE2 h2e)))
+      (fun hE vp hM => by
+        rcases (option_orElse_isSome _ _).mp hE with h1e | h2e
+        · have hA1N : a1.tp.nullable = true := hN1Eq.1.null (hE1 h1e)
+          rcases List.mem_append.mp hM with hv1 | hv2
+          · exact hEN1 h1e vp hv1
+          · cases hn : (seqEndTp ntT2 lpT2 (ntT2.get vp.varId) vp.seq).nullable with
             | false => rfl
-            | true => exact False.elim (hDisj12 tp.tok ⟨prodsWellTyped_term_mem_first hP1 ht1, prodsWellTyped_var_first_sub hP2 hv2 hMem⟩)
-          · cases hMem : TokSet.mem tp.tok (ntT2.get vp.varId).first with
+            | true => exact False.elim (hNoBothNull ⟨hA1N, (hP2.varsValid vp hv2).2.null hn⟩)
+        · have hA2N : a2.tp.nullable = true := h2.valTpEquiv.1.null (hE2 h2e)
+          rcases List.mem_append.mp hM with hv1 | hv2
+          · cases hn : (seqEndTp ntT2 lpT2 (ntT2.get vp.varId) vp.seq).nullable with
             | false => rfl
-            | true => exact False.elim (hDisj12 tp.tok ⟨prodsWellTyped_var_first_sub hP1 hv1 hMem, prodsWellTyped_term_mem_first hP2 ht2⟩)
-          · exact hP2.termsVarsDisj tp ht2 vp hv2
-        varsPairwiseDisj := List.pairwise_append.mpr ⟨hP1.varsPairwiseDisj, hP2.varsPairwiseDisj,
-          fun vp1 hv1 vp2 hv2 t ht1 ht2 =>
-            hDisj12 t ⟨prodsWellTyped_var_first_sub hP1 hv1 ht1, prodsWellTyped_var_first_sub hP2 hv2 ht2⟩⟩ }
+            | true => exact False.elim (hNoBothNull ⟨(hP1.varsValid vp hv1).2.null hn, hA2N⟩)
+          · exact hEN2 h2e vp hv2)
+      (prodsWellTyped_merge
+        (prodsWellTyped_mono_bound (tpLe_tDisj_left a1.tp a2.tp) hP1)
+        (prodsWellTyped_mono_bound (tpLe_tDisj_right a1.tp a2.tp) hP2)
+        (fun tp1 h1 tp2 h2 hEq => hDisj12 tp1.tok ⟨prodsWellTyped_term_mem_first hP1 h1,
+          hEq ▸ prodsWellTyped_term_mem_first hP2 h2⟩)
+        (fun tp1 h1 vp2 h2 => by
+          cases hm : TokSet.mem tp1.tok (seqEndTp ntT2 lpT2 (ntT2.get vp2.varId) vp2.seq).first with
+          | false => rfl
+          | true => exact False.elim (hDisj12 tp1.tok ⟨prodsWellTyped_term_mem_first hP1 h1,
+              prodsWellTyped_var_end_first_sub hP2 h2 hm⟩))
+        (fun tp2 h2 vp1 h1 => by
+          cases hm : TokSet.mem tp2.tok (seqEndTp ntT2 lpT2 (ntT2.get vp1.varId) vp1.seq).first with
+          | false => rfl
+          | true => exact False.elim (hDisj12 tp2.tok ⟨prodsWellTyped_var_end_first_sub hP1 h1 hm,
+              prodsWellTyped_term_mem_first hP2 h2⟩))
+        (fun vp1 hv1 vp2 hv2 t ht1 ht2 =>
+          hDisj12 t ⟨prodsWellTyped_var_end_first_sub hP1 hv1 ht1, prodsWellTyped_var_end_first_sub hP2 hv2 ht2⟩)
+        (fun vp1 hv1 vp2 hv2 hN1 hN2 =>
+          hNoBothNull ⟨(hP1.varsValid vp1 hv1).2.null hN1, (hP2.varsValid vp2 hv2).2.null hN2⟩))
+      (fun vp hM => (List.mem_append.mp hM).elim (h2.hTyped.ntVarsArePh n1 vp) (h2.hTyped.ntVarsArePh n2 vp))
       (fun hGu => by
         simp only [Tp.tDisj, Bool.and_eq_true] at hGu
         have hD1 : d1.vars = [] := h2.ntVarsEmptyPres s1.val (h1.valGuarded hGu.1)
@@ -992,18 +1900,21 @@ theorem norm_typed [Action arr] :
       rw [hLk] at hI
       exact ⟨0, ph, ntT, lpT,
         { hShift := shiftRen_id, hTyped := hSt,
-          phPres := fun _ => rfl, ntTpPres := fun _ => tpEquiv_refl _,
+          phPres := fun _ => rfl, phFresh := fun nid _ => ⟨nid, rfl⟩,
+          ntTpPres := fun _ => tpEquiv_refl _,
           ntVarsEmptyPres := fun _ hE => hE,
           valNotPh := hI.1, valTpEquiv := hI.2.1, valGuarded := hI.2.2 }⟩
     | envFix alpha =>
       rw [hLk] at hI
       exact (TypedStateExt.refl hSt).mkFreshNT ⟨none, [], [⟨_, alpha, .nil⟩], none⟩ (CtxTp.lookup idx Γ)
-        (fun h => by cases h)
+        (fun h => by cases h) (fun h => by cases h)
         { termsNodup := List.nodup_nil
           termsValid := fun _ h => by cases h
           varsValid := fun vp hM => by simp only [List.mem_singleton] at hM; subst hM; exact ⟨trivial, hI.2.1.1⟩
           termsVarsDisj := fun _ h => by cases h
-          varsPairwiseDisj := List.pairwise_singleton _ _ }
+          varsPairwiseDisj := List.pairwise_singleton _ _
+          varsAtMostOneNull := List.pairwise_singleton _ _ }
+        (fun vp hM => by simp only [List.mem_singleton] at hM; subst hM; exact hI.1)
         (fun hGu => by rw [hI.2.2] at hGu; cases hGu)
   | _, Γ, _, _, _, .letIn (ag := ag) (ab := ab) hG hB, st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm, AnnGrammar.tp]
@@ -1019,15 +1930,19 @@ theorem norm_typed [Action arr] :
     have ext := h1.toTypedExt.comp h2.toTypedExt
     exact ⟨k1 + k2, ph2, ntT2, lpT2,
       { hShift := ext.hShift, hTyped := ext.hTyped,
-        phPres := ext.phPres, ntTpPres := ext.ntTpPres, ntVarsEmptyPres := ext.ntVarsEmptyPres,
+        phPres := ext.phPres, phFresh := ext.phFresh,
+        ntTpPres := ext.ntTpPres, ntVarsEmptyPres := ext.ntVarsEmptyPres,
         valNotPh := h2.valNotPh, valTpEquiv := h2.valTpEquiv, valGuarded := h2.valGuarded }⟩
   | _, Γ, _, _, _, .label (lbl := lbl) (a := a) hG, st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm, AnnGrammar.tp]
     let s1 := DGNFNorm.norm st env a
     rcases norm_typed hG st ph ntT lpT env hSt hEnv with ⟨k1, ph1, ntT1, lpT1, h1⟩
+    have ⟨hE1, hEN1, hP1⟩ := h1.hTyped.ntsTyped s1.val
     exact h1.toTypedExt.mkFreshNT { HList.lookup s1.val s1.st.nts with label := some lbl } a.tp
-      (fun hE => h1.valTpEquiv.1.null ((h1.hTyped.ntsTyped s1.val).1 hE))
-      (prodsWellTyped_mono_bound h1.valTpEquiv.1 (h1.hTyped.ntsTyped s1.val).2)
+      (fun hE => h1.valTpEquiv.1.null (hE1 hE))
+      hEN1
+      (prodsWellTyped_mono_bound h1.valTpEquiv.1 hP1)
+      (h1.hTyped.ntVarsArePh s1.val)
       h1.valGuarded
   | _, Γ, _, _, _, .foldL (acc := acc1) (step := step) (init := initVal) (ab := ab) hB hSep, st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm]
@@ -1045,7 +1960,8 @@ theorem norm_typed [Action arr] :
       let stL := freshLoopState s1.st defLoop
       have extL : TypedStateExt st stL ph ntT lpT ph1 ntT1 (lpT1.weaken ab.tp) k1 s1.ren :=
         h1.toTypedExt.thenFreshLoop defLoop ab.tp
-          (prodsWellTyped_mono_bound h1.valTpEquiv.1 (h1.hTyped.ntsTyped s1.val).2)
+          (prodsWellTyped_mono_bound h1.valTpEquiv.1 (h1.hTyped.ntsTyped s1.val).2.2)
+          (h1.hTyped.ntVarsArePh s1.val)
       let bd' := HList.lookup s1.val stL.nts
       let firstStep := Action.actComp step (Action.actPair (Action.actConst initVal) Action.actId)
       let def2 : OpenNTDef stL.ntSig stL.loopSig arr Tok Payload acc1 :=
@@ -1053,17 +1969,41 @@ theorem norm_typed [Action arr] :
          bd'.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq (.map firstStep (.loop .here .nil))⟩,
          bd'.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.map firstStep (.loop .here .nil))⟩,
          some initVal⟩
+      have hPbd' := (extL.hTyped.ntsTyped s1.val).2.2
+      have hSfxV : seqValid ntT1 (lpT1.weaken ab.tp) (ntT1.get s1.val) (.map firstStep (.loop .here .nil)) :=
+        ⟨tpLe_separable_left h1.valTpEquiv.1 hSep, trivial⟩
       exact extL.mkFreshNT def2 (Tp.tStar ab.tp) (fun _ => rfl)
-        (prodsWellTyped_append_suffix ntT1 (lpT1.weaken ab.tp) (extL.hTyped.ntsTyped s1.val).2
-          (.map firstStep (.loop .here .nil))
-          ⟨tpLe_separable_left h1.valTpEquiv.1 hSep, trivial⟩
+        (fun _ vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          have ⟨hV0, hLe0⟩ := hPbd'.varsValid vp0 hM0
+          have hVS := (seqValid_of_le ntT1 (lpT1.weaken ab.tp) (.map firstStep (.loop .here .nil)) hLe0 hSfxV).1
+          rw [(seqValid_append ntT1 (lpT1.weaken ab.tp) vp0.seq (.map firstStep (.loop .here .nil)) hV0 hVS).2]
+          have hNoN : (seqEndTp ntT1 (lpT1.weaken ab.tp) (ntT1.get vp0.varId) vp0.seq).nullable = false := by
+            cases hn : (seqEndTp ntT1 (lpT1.weaken ab.tp) (ntT1.get vp0.varId) vp0.seq).nullable with
+            | false => rfl
+            | true =>
+              have hAbN : ab.tp.nullable = true := h1.valTpEquiv.1.null (hLe0.null hn)
+              rw [Tp.separable_not_left_nullable hSep] at hAbN; cases hAbN
+          exact (seqEndTp_not_null_first ntT1 (lpT1.weaken ab.tp) (.map firstStep (.loop .here .nil)) hNoN hVS).1)
+        (prodsWellTyped_append_suffix ntT1 (lpT1.weaken ab.tp) hPbd'
+          (.map firstStep (.loop .here .nil)) hSfxV
           (tpLe_tConcat_tStar h1.valTpEquiv.1 hSep))
+        (fun vp hM => by
+          rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+          exact extL.hTyped.ntVarsArePh s1.val vp0 hM0)
         (fun hGu => by
           have hBd' : bd'.vars = [] := freshLoop_ntVarsEmpty_pres s1.st defLoop s1.val (h1.valGuarded hGu)
           simp [def2, hBd'])
   | _, Γ, _, _, _, .foldL1 (acc := acc1) (step := step) (as_ := as_) (ab := ab) hS hB hSepB hSepS,
       st, ph, ntT, lpT, env, hSt, hEnv => by
     simp only [DGNFNorm.norm]
+    have hNotNullS : as_.tp.nullable = false := Tp.separable_not_left_nullable hSepS
+    have hGuSeed : (Tp.tConcat as_.tp (Tp.tStar ab.tp)).guarded = true → as_.tp.guarded = true := by
+      intro hGu
+      unfold Tp.tConcat at hGu
+      split at hGu
+      · exact hGu
+      · simp only [Bool.and_eq_true] at hGu; exact hGu.1
     cases hEmpS : Tp.isEmptyType as_.tp with
     | true =>
       simp only [↓reduceIte]
@@ -1076,10 +2016,11 @@ theorem norm_typed [Action arr] :
         rcases norm_typed hS st ph ntT lpT env hSt hEnv with ⟨k1, ph1, ntT1, lpT1, h1⟩
         exact ⟨k1, ph1, ntT1, lpT1,
           { hShift := h1.hShift, hTyped := h1.hTyped,
-            phPres := h1.phPres, ntTpPres := h1.ntTpPres, ntVarsEmptyPres := h1.ntVarsEmptyPres,
+            phPres := h1.phPres, phFresh := h1.phFresh,
+            ntTpPres := h1.ntTpPres, ntVarsEmptyPres := h1.ntVarsEmptyPres,
             valNotPh := h1.valNotPh,
             valTpEquiv := tpEquiv_trans h1.valTpEquiv (tpEquiv_tConcat_emptyStar hEmpS hEmpB hSepS),
-            valGuarded := fun hGu => h1.valGuarded (by unfold Tp.tConcat at hGu; split at hGu <;> exact hGu) }⟩
+            valGuarded := fun hGu => h1.valGuarded (hGuSeed hGu) }⟩
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
         let s1 := DGNFNorm.norm st env as_
@@ -1095,7 +2036,8 @@ theorem norm_typed [Action arr] :
         let stL := freshLoopState s2.st defLoop
         have extL : TypedStateExt st stL ph ntT lpT ph2 ntT2 (lpT2.weaken ab.tp) (k1 + k2) (Ren.comp s2.ren s1.ren) :=
           (h1.toTypedExt.comp h2.toTypedExt).thenFreshLoop defLoop ab.tp
-            (prodsWellTyped_mono_bound h2.valTpEquiv.1 (h2.hTyped.ntsTyped bodyId).2)
+            (prodsWellTyped_mono_bound h2.valTpEquiv.1 (h2.hTyped.ntsTyped bodyId).2.2)
+            (h2.hTyped.ntVarsArePh bodyId)
         let sd' := HList.lookup seedId stL.nts
         have hSdEq : TpEquiv (ntT2.get seedId) as_.tp := tpEquiv_trans (h2.ntTpPres s1.val) h1.valTpEquiv
         let def3 : OpenNTDef stL.ntSig stL.loopSig arr Tok Payload acc1 :=
@@ -1104,13 +2046,17 @@ theorem norm_typed [Action arr] :
            sd'.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.loop .here .nil)⟩,
            none⟩
         exact extL.mkFreshNT def3 (Tp.tConcat as_.tp (Tp.tStar ab.tp)) (fun h => by cases h)
-          (prodsWellTyped_append_suffix ntT2 (lpT2.weaken ab.tp) (extL.hTyped.ntsTyped seedId).2
+          (fun h => by cases h)
+          (prodsWellTyped_append_suffix ntT2 (lpT2.weaken ab.tp) (extL.hTyped.ntsTyped seedId).2.2
             (.loop .here .nil)
             ⟨tpLe_separable_left hSdEq.1 hSepS, trivial⟩
-            (tpLe_tConcat_left hSdEq.1 hSepS))
+            (tpLe_tConcat hSdEq.1 (tpLe_refl _)))
+          (fun vp hM => by
+            rcases List.mem_map.mp hM with ⟨vp0, hM0, rfl⟩
+            exact extL.hTyped.ntVarsArePh seedId vp0 hM0)
           (fun hGu => by
-            have hGS : as_.tp.guarded = true := by unfold Tp.tConcat at hGu; split at hGu <;> exact hGu
-            have hSd' : sd'.vars = [] := freshLoop_ntVarsEmpty_pres s2.st defLoop seedId (h2.ntVarsEmptyPres s1.val (h1.valGuarded hGS))
+            have hSd' : sd'.vars = [] := freshLoop_ntVarsEmpty_pres s2.st defLoop seedId
+              (h2.ntVarsEmptyPres s1.val (h1.valGuarded (hGuSeed hGu)))
             simp [def3, hSd'])
   | _, Γ, _, _, _, .fixRec (recs := recs) (annBinds := annBinds) (idx := idx) (tps := tps) (tps' := tps')
       hRec hEq hGuard, st, ph, ntT, lpT, env, hSt, hEnv => by
@@ -1121,7 +2067,7 @@ theorem norm_typed [Action arr] :
     let lpTP := allocLoopTypeMap st lpT recs
     let recEnv : NormEnv sP.st.ntSig (recs ++ _) :=
       HList.append (DGNFNorm.toFixEnv sP.val) (HList.map (EnvBind.rename sP.ren) env)
-    have hStP : StateTyped sP.st ntTP lpTP := allocPlaceholders_stateTyped hSt tps'
+    have hStP : StateTyped sP.st phP ntTP lpTP := allocPlaceholders_stateTyped hSt tps'
     have hRecEnv : EnvTyped sP.st phP ntTP (HList.append (unmarkGuarded tps) Γ) recEnv := by
       intro β x
       cases hSp : idxSplit x with
@@ -1200,49 +2146,89 @@ theorem norm_typed [Action arr] :
       have h1 := hB.ntTpPres (HList.lookup i sP.val)
       rw [allocNTTypeMap_val st ntT tps' i] at h1
       exact h1
-    have hBoundTyped : ∀ {r} (nid : Idx sB.st.ntSig r), alphaIds.contains nid.toNat = true →
-        (HList.lookup nid stCopied.nts).vars = [] ∧
-        ((HList.lookup nid stCopied.nts).eps.isSome = true → (ntTB.get nid).nullable = true) ∧
-        ProdsWellTyped ntTB lpTB (HList.lookup nid stCopied.nts).terms [] (ntTB.get nid) := by
+    have hBoundVarsNil : ∀ {r} (nid : Idx sB.st.ntSig r), alphaIds.contains nid.toNat = true →
+        (HList.lookup nid stCopied.nts).vars = [] := by
       intro r nid hC
       rcases (mem_collectIds_iff alphas nid.toNat).mp hC with ⟨β, i, hi⟩
       rcases idx_toNat_eq (HList.lookup i alphas) nid hi with ⟨hTy, hIdx⟩
       cases hTy; dsimp only at hIdx; subst hIdx
-      have hLk : HList.lookup (HList.lookup i alphas) stCopied.nts =
-          HList.lookup (HList.lookup i sB.val) sB.st.nts :=
-        copyRecDefs_lookup_alpha sB.st.nts alphas sB.val hDist hDisj i
-      have hVarsNil : (HList.lookup (HList.lookup i sB.val) sB.st.nts).vars = [] :=
-        hB.valGuarded i (allGuarded_lookup hGuard i)
-      have hBodyToAlpha : TpLe (ntTB.get (HList.lookup i sB.val)) (ntTB.get (HList.lookup i alphas)) :=
-        tpLe_trans (hB.valTpEquiv i).1 (hAlphaTp i).2
-      rw [hLk]
-      refine ⟨hVarsNil, fun hE => hBodyToAlpha.null ((hB.hTyped.ntsTyped (HList.lookup i sB.val)).1 hE), ?_⟩
-      have hPB := prodsWellTyped_mono_bound hBodyToAlpha (hB.hTyped.ntsTyped (HList.lookup i sB.val)).2
-      rwa [hVarsNil] at hPB
-    have hCopiedTyped : StateTyped stCopied ntTB lpTB := by
-      refine { ntsTyped := ?_, loopsTyped := hB.hTyped.loopsTyped }
+      rw [copyRecDefs_lookup_alpha sB.st.nts alphas sB.val hDist hDisj i]
+      exact hB.valGuarded i (allGuarded_lookup hGuard i)
+    have hCopiedNTs : ∀ {r} (nid : Idx sB.st.ntSig r),
+        ((HList.lookup nid stCopied.nts).eps.isSome = true → (ntTB.get nid).nullable = true) ∧
+        ((HList.lookup nid stCopied.nts).eps.isSome = true →
+          ∀ vp ∈ (HList.lookup nid stCopied.nts).vars,
+            (seqEndTp ntTB lpTB (ntTB.get vp.varId) vp.seq).nullable = false) ∧
+        ProdsWellTyped ntTB lpTB (HList.lookup nid stCopied.nts).terms (HList.lookup nid stCopied.nts).vars (ntTB.get nid) := by
       intro r nid
       cases hC : alphaIds.contains nid.toNat with
       | false =>
-        have hLk : HList.lookup nid stCopied.nts = HList.lookup nid sB.st.nts :=
-          copyRecDefs_lookup_other sB.st.nts alphas sB.val nid hC
-        rw [hLk]; exact hB.hTyped.ntsTyped nid
+        rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val nid hC]
+        exact hB.hTyped.ntsTyped nid
       | true =>
-        have ⟨hV, hE, hP⟩ := hBoundTyped nid hC
-        exact ⟨hE, by rw [hV]; exact hP⟩
-    have hElimTyped : StateTyped (elimState stCopied alphaIds) ntTB lpTB := by
-      refine { ntsTyped := ?_, loopsTyped := ?_ }
-      · intro r nid
-        dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
-        rw [lookup_hlist_map]
-        exact substNTDef_wellTyped stCopied.nts ntTB lpTB alphaIds hBoundTyped
-          (HList.lookup nid stCopied.nts) (ntTB.get nid)
-          (hCopiedTyped.ntsTyped nid).1 (hCopiedTyped.ntsTyped nid).2
+        rcases (mem_collectIds_iff alphas nid.toNat).mp hC with ⟨β, i, hi⟩
+        rcases idx_toNat_eq (HList.lookup i alphas) nid hi with ⟨hTy, hIdx⟩
+        cases hTy; dsimp only at hIdx; subst hIdx
+        rw [copyRecDefs_lookup_alpha sB.st.nts alphas sB.val hDist hDisj i]
+        have hBodyToAlpha : TpLe (ntTB.get (HList.lookup i sB.val)) (ntTB.get (HList.lookup i alphas)) :=
+          tpLe_trans (hB.valTpEquiv i).1 (hAlphaTp i).2
+        have ⟨hEB, hENB, hPB⟩ := hB.hTyped.ntsTyped (HList.lookup i sB.val)
+        exact ⟨fun hE => hBodyToAlpha.null (hEB hE), hENB, prodsWellTyped_mono_bound hBodyToAlpha hPB⟩
+    have hCopiedPh : ∀ {r} (nid : Idx sB.st.ntSig r) (vp : VarProd sB.st.ntSig sB.st.loopSig arr r),
+        vp ∈ (HList.lookup nid stCopied.nts).vars → phB.get vp.varId = true := by
+      intro r nid vp hM
+      cases hC : alphaIds.contains nid.toNat with
+      | false =>
+        rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val nid hC] at hM
+        exact hB.hTyped.ntVarsArePh nid vp hM
+      | true =>
+        rw [hBoundVarsNil nid hC] at hM; cases hM
+    have hCopiedDag : ∀ {r} (nid : Idx sB.st.ntSig r) (vp : VarProd sB.st.ntSig sB.st.loopSig arr r),
+        vp ∈ (HList.lookup nid stCopied.nts).vars → vp.seq.consGt nid.toNat := by
+      intro r nid vp hM
+      cases hC : alphaIds.contains nid.toNat with
+      | false =>
+        rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val nid hC] at hM
+        exact hB.hTyped.ntVarsDag nid vp hM
+      | true =>
+        rw [hBoundVarsNil nid hC] at hM; cases hM
+    have ⟨hElimT, hElimPh, hElimDag, hElimNoBound, hElimNilPres⟩ :=
+      elimNTsAux_typed alphaIds phB ntTB lpTB stCopied.loops stCopied.nts
+        hCopiedNTs hCopiedPh hCopiedDag hBoundVarsNil 0 Ren.id shiftRen_id (by simp)
+    have hElimBoundNil : ∀ {r} (nid : Idx sB.st.ntSig r), alphaIds.contains nid.toNat = true →
+        (HList.lookup nid (DGNFNorm.elimNTsAux alphaIds stCopied.loops stCopied.nts Ren.id)).vars = [] :=
+      fun nid hC => hElimNilPres nid (hBoundVarsNil nid hC)
+    have hElimTyped : StateTyped (elimState stCopied alphaIds) phOut ntTB lpTB := by
+      refine { ntsTyped := hElimT, loopsTyped := ?_, ntVarsArePh := ?_, loopVarsArePh := ?_, ntVarsDag := hElimDag }
       · intro acc lid
         dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
         rw [lookup_hlist_map]
-        exact substLoopDef_wellTyped stCopied.nts ntTB lpTB alphaIds hBoundTyped
-          (HList.lookup lid stCopied.loops) (lpTB.get lid) (hCopiedTyped.loopsTyped lid)
+        exact (substLoopDef_wellTyped _ stCopied.loops ntTB lpTB alphaIds phB hElimT hElimBoundNil
+          (fun nid vp hM => ⟨hElimNoBound nid (Nat.zero_le _) vp hM, hElimPh nid vp hM, hElimDag nid vp hM⟩)
+          (HList.lookup lid stCopied.loops) (lpTB.get lid) (hB.hTyped.loopsTyped lid)
+          (hB.hTyped.loopVarsArePh lid)).1
+      · intro r nid vp hM
+        dsimp only [phOut]
+        rw [hElimNoBound nid (Nat.zero_le _) vp hM]
+        exact hElimPh nid vp hM
+      · intro acc lid vp hM
+        dsimp only [elimState, DGNFNorm.eliminatePlaceholders] at hM
+        have hGo : ∀ (d : OpenLoopDef stCopied.ntSig stCopied.loopSig arr Tok Payload acc)
+            (d0 : OpenLoopDef stCopied.ntSig stCopied.loopSig arr Tok Payload acc),
+            d = DGNFNorm.substLoopDef (DGNFNorm.elimNTsAux alphaIds stCopied.loops stCopied.nts Ren.id)
+                  stCopied.loops alphaIds d0 →
+            ProdsWellTyped ntTB lpTB d0.terms d0.vars (lpTB.get lid) →
+            (∀ vp0 ∈ d0.vars, phB.get vp0.varId = true) →
+            ∀ vp' : VarProd stCopied.ntSig stCopied.loopSig arr d.elem,
+              vp' ∈ d.vars → phOut.get vp'.varId = true := by
+          intro d d0 hd hP0 hPh0 vp' hM'; subst hd
+          have ⟨hNotB, hPhB'⟩ := (substLoopDef_wellTyped _ stCopied.loops ntTB lpTB alphaIds phB
+            hElimT hElimBoundNil
+            (fun nid vp0 hM0 => ⟨hElimNoBound nid (Nat.zero_le _) vp0 hM0, hElimPh nid vp0 hM0, hElimDag nid vp0 hM0⟩)
+            d0 (lpTB.get lid) hP0 hPh0).2 vp' hM'
+          dsimp only [phOut]; rw [hNotB]; exact hPhB'
+        exact hGo _ (HList.lookup lid stCopied.loops) (lookup_hlist_map _ lid stCopied.loops)
+          (hB.hTyped.loopsTyped lid) (hB.hTyped.loopVarsArePh lid) vp hM
     exact ⟨recs.length + kB, phOut, ntTB, lpTB,
       { hShift := shiftRen_comp (allocPlaceholders_shift st recs) hB.hShift
         hTyped := hElimTyped
@@ -1250,6 +2236,22 @@ theorem norm_typed [Action arr] :
           dsimp only [phOut, Ren.comp]
           rw [hOldNotAlpha nid]
           exact (hB.phPres (sP.ren nid)).trans (allocPh_ren st ph recs nid)
+        phFresh := fun nid hP => by
+          dsimp only [phOut] at hP
+          cases hC : alphaIds.contains nid.toNat with
+          | true => rw [hC] at hP; cases hP
+          | false =>
+            simp only [hC, Bool.false_eq_true, ↓reduceIte] at hP
+            rcases hB.phFresh nid hP with ⟨mid, rfl⟩
+            have hMidP : phP.get mid = true := (hB.phPres mid).symm.trans hP
+            rcases allocPh_fresh st ph recs mid hMidP with hInP | ⟨old, rfl⟩
+            · exfalso
+              rcases (mem_collectIds_iff sP.val mid.toNat).mp hInP with ⟨β, i, hi⟩
+              have hIn : alphaIds.contains (sB.ren mid).toNat = true :=
+                (mem_collectIds_iff alphas _).mpr ⟨β, i, by
+                  rw [hLookupAlpha i, hB.hShift, hB.hShift, hi]⟩
+              rw [hIn] at hC; cases hC
+            · exact ⟨old, rfl⟩
         ntTpPres := fun nid => by
           dsimp only [Ren.comp]
           have h1 := hB.ntTpPres (sP.ren nid)
@@ -1261,24 +2263,15 @@ theorem norm_typed [Action arr] :
             dsimp only [stCopied, copiedState]
             rw [copyRecDefs_lookup_other sB.st.nts alphas sB.val _ (hOldNotAlpha nid)]
             exact hEB
-          change (HList.lookup (sB.ren (sP.ren nid)) (elimState stCopied alphaIds).nts).vars = []
-          dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
-          rw [lookup_hlist_map]
-          simp [DGNFNorm.substNTDef, hEC, DGNFNorm.expandVars]
+          exact hElimNilPres _ hEC
         valNotPh := by
           dsimp only [phOut]
           have hIn : alphaIds.contains (HList.lookup idx alphas).toNat = true :=
             (mem_collectIds_iff alphas _).mpr ⟨_, idx, rfl⟩
           rw [hIn]; rfl
         valTpEquiv := hAlphaTp idx
-        valGuarded := fun _ => by
-          have hIn : alphaIds.contains (HList.lookup idx alphas).toNat = true :=
-            (mem_collectIds_iff alphas _).mpr ⟨_, idx, rfl⟩
-          have hEC := (hBoundTyped (HList.lookup idx alphas) hIn).1
-          change (HList.lookup (HList.lookup idx alphas) (elimState stCopied alphaIds).nts).vars = []
-          dsimp only [elimState, DGNFNorm.eliminatePlaceholders]
-          rw [lookup_hlist_map]
-          simp [DGNFNorm.substNTDef, hEC, DGNFNorm.expandVars] }⟩
+        valGuarded := fun _ =>
+          hElimBoundNil (HList.lookup idx alphas) ((mem_collectIds_iff alphas _).mpr ⟨_, idx, rfl⟩) }⟩
 
 theorem normRecBinds_typed [Action arr] :
     {fullCtx : List Type} → {Γ : CtxTp Tok fullCtx} →
@@ -1289,13 +2282,14 @@ theorem normRecBinds_typed [Action arr] :
     (st : OpenState arr Tok Payload) → (ph : NTPred st.ntSig) →
     (ntT : NTTypeMap Tok st.ntSig) → (lpT : LoopTypeMap Tok st.loopSig) →
     (env : NormEnv st.ntSig fullCtx) →
-    StateTyped st ntT lpT → EnvTyped st ph ntT Γ env →
+    StateTyped st ph ntT lpT → EnvTyped st ph ntT Γ env →
     NormRecTypedPost st ph ntT lpT tps (DGNFNorm.normRecBinds st env annBinds)
   | _, _, _, _, _, _, .nil, st, ph, ntT, lpT, _, hSt, _ =>
     ⟨0, ph, ntT, lpT,
       { hShift := shiftRen_id
         hTyped := hSt
         phPres := fun _ => rfl
+        phFresh := fun nid _ => ⟨nid, rfl⟩
         ntTpPres := fun _ => tpEquiv_refl _
         ntVarsEmptyPres := fun _ hE => hE
         valNotPh := fun i => by cases i
@@ -1312,6 +2306,11 @@ theorem normRecBinds_typed [Action arr] :
       { hShift := shiftRen_comp h1.hShift h2.hShift
         hTyped := h2.hTyped
         phPres := fun nid => (h2.phPres (s1.ren nid)).trans (h1.phPres nid)
+        phFresh := fun nid hP => by
+          rcases h2.phFresh nid hP with ⟨old1, rfl⟩
+          have hP1 : ph1.get old1 = true := (h2.phPres old1).symm.trans hP
+          rcases h1.phFresh old1 hP1 with ⟨old0, rfl⟩
+          exact ⟨old0, rfl⟩
         ntTpPres := fun nid => tpEquiv_trans (h2.ntTpPres (s1.ren nid)) (h1.ntTpPres nid)
         ntVarsEmptyPres := fun nid hE => h2.ntVarsEmptyPres (s1.ren nid) (h1.ntVarsEmptyPres nid hE)
         valNotPh := fun i => by
@@ -1329,7 +2328,7 @@ theorem normRecBinds_typed [Action arr] :
 end
 
 -- ---------------------------------------------------------------------------
--- 5. Bridging `StateTyped` to `DGNF.validate = []` (Theorem 3.7)
+-- 6. Bridging `StateTyped` to `DGNF.validate = []` (Theorem 3.7)
 -- ---------------------------------------------------------------------------
 
 omit [DecidableEq Tok] in
@@ -1367,19 +2366,19 @@ private theorem mem_foldr_insert_terms {ns ls : List Type} {r : Type}
     · rcases ih hR with ⟨tp', hM, hEq⟩
       exact ⟨tp', List.Mem.tail _ hM, hEq⟩
 
-private theorem mem_ntFirst_sub {st : OpenState arr Tok Payload}
+private theorem mem_ntFirst_sub {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) {r : Type} (nid : Idx st.ntSig r) {t : Tok}
+    (hSt : StateTyped st ph ntT lpT) {r : Type} (nid : Idx st.ntSig r) {t : Tok}
     (ht : TokSet.mem t (DGNF.ntFirst (DGNFNorm.closeNTs st.nts) nid) = true) :
     TokSet.mem t (ntT.get nid).first = true := by
   unfold DGNF.ntFirst at ht
   rw [closeNTs_lookup_val st.nts nid] at ht
   rcases mem_foldr_insert_terms _ t ht with ⟨tp, hM, rfl⟩
-  exact prodsWellTyped_term_mem_first (hSt.ntsTyped nid).2 hM
+  exact prodsWellTyped_term_mem_first (hSt.ntsTyped nid).2.2 hM
 
-private theorem mem_loopFirst_sub {st : OpenState arr Tok Payload}
+private theorem mem_loopFirst_sub {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) {acc : Type} (lid : Idx st.loopSig acc) {t : Tok}
+    (hSt : StateTyped st ph ntT lpT) {acc : Type} (lid : Idx st.loopSig acc) {t : Tok}
     (ht : TokSet.mem t (DGNF.loopFirst (DGNFNorm.closeLoops st.loops) lid) = true) :
     TokSet.mem t (lpT.get lid).first = true := by
   unfold DGNF.loopFirst at ht
@@ -1394,18 +2393,18 @@ private theorem mem_loopFirst_sub {st : OpenState arr Tok Payload}
     exact prodsWellTyped_term_mem_first (hSt.loopsTyped lid) hM
   exact hGo _ (closeLoops_lookup_val st.loops lid) ht
 
-private theorem ntNullable_imp_tp {st : OpenState arr Tok Payload}
+private theorem ntNullable_imp_tp {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) {r : Type} (nid : Idx st.ntSig r)
+    (hSt : StateTyped st ph ntT lpT) {r : Type} (nid : Idx st.ntSig r)
     (hN : DGNF.ntNullable (DGNFNorm.closeNTs st.nts) nid = true) :
     (ntT.get nid).nullable = true := by
   unfold DGNF.ntNullable at hN
   rw [closeNTs_lookup_val st.nts nid] at hN
   exact (hSt.ntsTyped nid).1 hN
 
-private theorem seqFirst_disjoint_flast {st : OpenState arr Tok Payload}
+private theorem seqFirst_disjoint_flast {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) :
+    (hSt : StateTyped st ph ntT lpT) :
     {x y : Type} → (s : NTSeq st.ntSig st.loopSig arr x y) →
     ∀ {q : Tp Tok} {c : Tok}, TokSet.mem c q.first = true → seqValid ntT lpT q s →
     ∀ t, TokSet.mem t (DGNF.seqFirst (DGNFNorm.closeNTs st.nts) (DGNFNorm.closeLoops st.loops) s) = true →
@@ -1419,11 +2418,11 @@ private theorem seqFirst_disjoint_flast {st : OpenState arr Tok Payload}
     cases hN : DGNF.ntNullable (DGNFNorm.closeNTs st.nts) nid with
     | false =>
       simp only [hN, Bool.false_eq_true, ↓reduceIte] at ht
-      exact Tp.separable_disjoint_flast_first hSep t ⟨hFl, mem_ntFirst_sub hSt nid ht⟩
+      exact Tp.seqSeparable_disjoint_flast_first hSep t ⟨hFl, mem_ntFirst_sub hSt nid ht⟩
     | true =>
       simp only [hN, ↓reduceIte, TokSet.mem_union, Bool.or_eq_true] at ht
       rcases ht with h1 | h2
-      · exact Tp.separable_disjoint_flast_first hSep t ⟨hFl, mem_ntFirst_sub hSt nid h1⟩
+      · exact Tp.seqSeparable_disjoint_flast_first hSep t ⟨hFl, mem_ntFirst_sub hSt nid h1⟩
       · have hNq := ntNullable_imp_tp hSt nid hN
         have hFl' := mem_flast_tConcat_of_left_flast (Tp.isEmpty_false_of_mem_first hc) hNe hNq hFl
         exact seqFirst_disjoint_flast hSt rest (mem_first_tConcat hc hNe) hR t h2 hFl'
@@ -1449,9 +2448,9 @@ private theorem tokSet_inter_eq_nil {s1 s2 : TokSet Tok}
     exact hDisj t hm.1 hm.2
 
 private theorem checkSeqGuarded_eq_nil [TokenName Tok]
-    {st : OpenState arr Tok Payload}
+    {st : OpenState arr Tok Payload} {ph : NTPred st.ntSig}
     {ntT : NTTypeMap Tok st.ntSig} {lpT : LoopTypeMap Tok st.loopSig}
-    (hSt : StateTyped st ntT lpT) (owner : Nat) :
+    (hSt : StateTyped st ph ntT lpT) (owner : Nat) :
     {x y : Type} → (s : NTSeq st.ntSig st.loopSig arr x y) →
     ∀ {p : Tp Tok} {c : Tok}, TokSet.mem c p.first = true → seqValid ntT lpT p s →
     DGNF.checkSeqGuarded (DGNFNorm.closeNTs st.nts) (DGNFNorm.closeLoops st.loops) owner s = []
@@ -1553,8 +2552,50 @@ private theorem validateLoops_eq_nil [TokenName Tok] {ns ls : List Type}
     rfl
 
 -- ---------------------------------------------------------------------------
--- 6. Public Theorem 3.7 Exports
+-- 7. Public Exports (`norm_no_leftover_vars` & Theorem 3.7)
 -- ---------------------------------------------------------------------------
+
+private theorem initStateTyped :
+    StateTyped (arr := arr) (Tok := Tok) (Payload := Payload)
+      ⟨[], [], .nil, .nil⟩ (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty :=
+  { ntsTyped := fun i => by cases i
+    loopsTyped := fun l => by cases l
+    ntVarsArePh := fun i => by cases i
+    loopVarsArePh := fun l => by cases l
+    ntVarsDag := fun i => by cases i }
+
+/--
+**No Leftover Placeholders (`norm_no_leftover_vars`, `flap` Lemma 3.4 / Theorem 3.3)**:
+Normalizing any closed `CheckedGrammar` eliminates every placeholder variable production
+from every nonterminal and loop definition, justifying the totality of `DGNFNorm.normalize`.
+-/
+theorem norm_no_leftover_vars [Action arr]
+    {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
+    let res := DGNFNorm.norm ⟨[], [], .nil, .nil⟩ .nil cg.ann
+    (∀ {r} (nid : Idx res.st.ntSig r), (HList.lookup nid res.st.nts).vars = []) ∧
+    (∀ {acc} (lid : Idx res.st.loopSig acc), (HList.lookup lid res.st.loops).vars = []) := by
+  intro res
+  let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
+  have hInitEnv : EnvTyped initSt (NTPred.empty []) NTTypeMap.empty .nil .nil :=
+    fun i => by cases i
+  rcases norm_typed cg.hAnn initSt (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty .nil initStateTyped hInitEnv with
+    ⟨_, ph', _, _, hPost⟩
+  have hNoPh : ∀ {r} (nid : Idx res.st.ntSig r), ph'.get nid = false := by
+    intro r nid
+    cases hP : ph'.get nid with
+    | false => rfl
+    | true => rcases hPost.phFresh nid hP with ⟨old, _⟩; cases old
+  refine ⟨fun nid => ?_, fun lid => ?_⟩
+  · cases hV : (HList.lookup nid res.st.nts).vars with
+    | nil => rfl
+    | cons vp _ =>
+      have hPh := hPost.hTyped.ntVarsArePh nid vp (by rw [hV]; exact List.Mem.head _)
+      rw [hNoPh vp.varId] at hPh; cases hPh
+  · cases hV : (HList.lookup lid res.st.loops).vars with
+    | nil => rfl
+    | cons vp _ =>
+      have hPh := hPost.hTyped.loopVarsArePh lid vp (by rw [hV]; exact List.Mem.head _)
+      rw [hNoPh vp.varId] at hPh; cases hPh
 
 /--
 **Theorem 3.7 — Determinism (`normalize_dgnf_nodup`)**:
@@ -1569,16 +2610,14 @@ theorem normalize_dgnf_nodup [Action arr]
   dsimp only [DGNFNorm.normalize]
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := DGNFNorm.norm initSt .nil cg.ann
-  have hInitSt : StateTyped initSt NTTypeMap.empty LoopTypeMap.empty :=
-    ⟨(fun i => by cases i), (fun l => by cases l)⟩
   have hInitEnv : EnvTyped initSt (NTPred.empty []) NTTypeMap.empty .nil .nil :=
     fun i => by cases i
-  rcases norm_typed cg.hAnn initSt (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty .nil hInitSt hInitEnv with
-    ⟨_, _, ntT', lpT', hPost⟩
+  rcases norm_typed cg.hAnn initSt (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty .nil initStateTyped hInitEnv with
+    ⟨_, _, _, _, hPost⟩
   refine ⟨fun nid => ?_, fun lid => ?_⟩
   · change ((HList.lookup nid (DGNFNorm.closeNTs res.st.nts)).terms.map (·.tok)).Nodup
     rw [closeNTs_lookup_val res.st.nts nid]
-    exact (hPost.hTyped.ntsTyped nid).2.termsNodup
+    exact (hPost.hTyped.ntsTyped nid).2.2.termsNodup
   · change ((HList.lookup lid (DGNFNorm.closeLoops res.st.loops)).terms.map (·.tok)).Nodup
     have hGo : ∀ (d : ClosedLoopDef res.st.ntSig res.st.loopSig arr Tok Payload _),
         d = ⟨(HList.lookup lid res.st.loops).label, (HList.lookup lid res.st.loops).elem,
@@ -1603,16 +2642,14 @@ theorem normalize_dgnf_guarded_eps [Action arr] [TokenName Tok]
   dsimp only [DGNFNorm.normalize]
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := DGNFNorm.norm initSt .nil cg.ann
-  have hInitSt : StateTyped initSt NTTypeMap.empty LoopTypeMap.empty :=
-    ⟨(fun i => by cases i), (fun l => by cases l)⟩
   have hInitEnv : EnvTyped initSt (NTPred.empty []) NTTypeMap.empty .nil .nil :=
     fun i => by cases i
-  rcases norm_typed cg.hAnn initSt (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty .nil hInitSt hInitEnv with
-    ⟨_, _, ntT', lpT', hPost⟩
+  rcases norm_typed cg.hAnn initSt (NTPred.empty []) NTTypeMap.empty LoopTypeMap.empty .nil initStateTyped hInitEnv with
+    ⟨_, _, _, _, hPost⟩
   refine ⟨fun nid tp hM owner => ?_, fun lid tp hM owner => ?_⟩
   · change tp ∈ (HList.lookup nid (DGNFNorm.closeNTs res.st.nts)).terms at hM
     rw [closeNTs_lookup_val res.st.nts nid] at hM
-    have hV := ((hPost.hTyped.ntsTyped nid).2.termsValid tp hM).1
+    have hV := ((hPost.hTyped.ntsTyped nid).2.2.termsValid tp hM).1
     exact checkSeqGuarded_eq_nil hPost.hTyped owner tp.seq (c := tp.tok) (by simp [Tp.tTok, TokSet.mem]) hV
   · have hGo : ∀ (d : ClosedLoopDef res.st.ntSig res.st.loopSig arr Tok Payload _),
         d = ⟨(HList.lookup lid res.st.loops).label, (HList.lookup lid res.st.loops).elem,

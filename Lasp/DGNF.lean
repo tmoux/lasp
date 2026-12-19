@@ -304,9 +304,42 @@ def copyRecDefs {ntSig loopSig : List Type}
     let bodyDef := HList.lookup bodyId nts
     copyRecDefs (hupdate alpha bodyDef nts) alphas bodyIds
 
+/-- Unfold the leading nullable steps of a continuation `s : NTSeq ... x r` given an
+    ε-value `e : arr Unit x` for the prefix, producing head-position `(terms, vars, eps)`.
+    Powers both full LL(1) nullable-left `.seq` and placeholder elimination `expandVars`. -/
+def expandNullSeq [Action arr] {ntSig loopSig : List Type}
+    (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig) :
+    {x r : Type} → arr Unit x → NTSeq ntSig loopSig arr x r →
+    List (TermProd ntSig loopSig arr Tok Payload r) ×
+    List (VarProd ntSig loopSig arr r) ×
+    Option (arr Unit r)
+  | _, _, e, .nil => ([], [], some e)
+  | _, _, e, .map f rest => expandNullSeq nts loops (Action.actComp f e) rest
+  | _, _, e, .cons nid rest =>
+      let d := HList.lookup nid nts
+      let pairSfx := NTSeq.map (Action.actPair (Action.actConst e) Action.actId) rest
+      let ts := d.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq pairSfx⟩
+      let vs := d.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq pairSfx⟩
+      match d.eps with
+      | none => (ts, vs, none)
+      | some e2 =>
+          let (ts2, vs2, eps2) := expandNullSeq nts loops (Action.actPair e e2) rest
+          (ts ++ ts2, vs ++ vs2, eps2)
+  | _, _, e, .loop lid rest =>
+      let d := HList.lookup lid loops
+      let stepSfx := NTSeq.map
+        (Action.actComp d.step (Action.actPair (Action.actConst e) Action.actId))
+        (.loop lid rest)
+      let ts := d.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq stepSfx⟩
+      let vs := d.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq stepSfx⟩
+      let (ts2, vs2, eps2) := expandNullSeq nts loops e rest
+      (ts ++ ts2, vs ++ vs2, eps2)
+
 /-- Expand and eliminate every `VarProd` whose target `varId.toNat` is in `boundIds`. -/
 def expandVars [Action arr]
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (boundIds : List Nat) :
     List (VarProd ntSig loopSig arr r) →
     List (TermProd ntSig loopSig arr Tok Payload r) ×
@@ -314,7 +347,7 @@ def expandVars [Action arr]
     Option (arr Unit r)
   | [] => ([], [], none)
   | vp :: rest =>
-    let (accT, accV, accE) := expandVars nts boundIds rest
+    let (accT, accV, accE) := expandVars nts loops boundIds rest
     if !boundIds.contains vp.varId.toNat then
       (accT, vp :: accV, accE)
     else
@@ -323,22 +356,20 @@ def expandVars [Action arr]
         ⟨tp.tok, NTSeq.append tp.seq vp.seq⟩
       let newVars := alphaDef.vars.map fun av =>
         ⟨av.targetType, av.varId, NTSeq.append av.seq vp.seq⟩
-      let newEps :=
+      let (nullTerms, nullVars, newEps) :=
         match alphaDef.eps with
-        | none => none
-        | some epsAct =>
-          match vp.seq.extractPureMap with
-          | some f => some (Action.actComp f epsAct)
-          | none => none -- unreachable on well-typed grammars (separability)
+        | none => ([], [], none)
+        | some epsAct => expandNullSeq nts loops epsAct vp.seq
       let mergedEps := newEps.orElse (fun _ => accE)
-      (newTerms ++ accT, newVars ++ accV, mergedEps)
+      (newTerms ++ nullTerms ++ accT, newVars ++ nullVars ++ accV, mergedEps)
 
 def substNTDef [Action arr]
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (boundIds : List Nat)
     (d : OpenNTDef ntSig loopSig arr Tok Payload r) :
     OpenNTDef ntSig loopSig arr Tok Payload r :=
-  let (extraTerms, keptVars, extraEps) := expandVars nts boundIds d.vars
+  let (extraTerms, keptVars, extraEps) := expandVars nts loops boundIds d.vars
   let inheritedLabel :=
     match d.label, d.terms, d.vars with
     | none, [], [vp] =>
@@ -354,11 +385,27 @@ def substNTDef [Action arr]
 
 def substLoopDef [Action arr]
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
+    (loops : HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig)
     (boundIds : List Nat)
     (d : OpenLoopDef ntSig loopSig arr Tok Payload acc) :
     OpenLoopDef ntSig loopSig arr Tok Payload acc :=
-  let (extraTerms, keptVars, _) := expandVars nts boundIds d.vars
+  let (extraTerms, keptVars, _) := expandVars nts loops boundIds d.vars
   { d with terms := d.terms ++ extraTerms, vars := keptVars }
+
+/-- Right-to-left (oldest-to-newest) substitution over `nts`, ensuring that whenever
+    `expandNullSeq` unfolds a `.cons target` in `vp.seq`, `target` (which has strictly
+    larger `Idx.toNat`) has already had all `boundIds` eliminated. -/
+def elimNTsAux [Action arr] {fullSig loopSig : List Type} (boundIds : List Nat)
+    (loops : HList (OpenLoopDef fullSig loopSig arr Tok Payload) loopSig)
+    (cur : HList (OpenNTDef fullSig loopSig arr Tok Payload) fullSig) :
+    {sub : List Type} → Ren sub fullSig →
+    HList (OpenNTDef fullSig loopSig arr Tok Payload) fullSig
+  | [], _ => cur
+  | _ :: _, f =>
+    let cur' := elimNTsAux boundIds loops cur (fun i => f (.there i))
+    let nid := f .here
+    let d := HList.lookup nid cur'
+    hupdate nid (substNTDef cur' loops boundIds d) cur'
 
 def eliminatePlaceholders [Action arr] {ntSig loopSig : List Type}
     (nts : HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig)
@@ -366,12 +413,30 @@ def eliminatePlaceholders [Action arr] {ntSig loopSig : List Type}
     (boundIds : List Nat) :
     HList (OpenNTDef ntSig loopSig arr Tok Payload) ntSig ×
     HList (OpenLoopDef ntSig loopSig arr Tok Payload) loopSig :=
-  let nts' := HList.map (substNTDef nts boundIds) nts
-  let loops' := HList.map (substLoopDef nts boundIds) loops
+  let nts' := elimNTsAux boundIds loops nts Ren.id
+  let loops' := HList.map (substLoopDef nts' loops boundIds) loops
   (nts', loops')
 
+/-- Combine `d1` and `d2` (for `n2`) into the `OpenNTDef` for `seq g1 g2`, including
+    `d2`'s productions paired with `e1 ()` whenever `d1.eps = some e1` (full LL(1)). -/
+def mkSeqDef [Action arr] {ntSig loopSig : List Type} {α β : Type}
+    (d1 : OpenNTDef ntSig loopSig arr Tok Payload α)
+    (n2 : Idx ntSig β)
+    (d2 : OpenNTDef ntSig loopSig arr Tok Payload β) :
+    OpenNTDef ntSig loopSig arr Tok Payload (α × β) :=
+  let seqTerms := d1.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq (.cons n2 .nil)⟩
+  let seqVars := d1.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.cons n2 .nil)⟩
+  match d1.eps with
+  | none => ⟨d1.label, seqTerms, seqVars, none⟩
+  | some e1 =>
+      let pairAct : arr β (α × β) := Action.actPair (Action.actConst e1) Action.actId
+      let epsTerms := d2.terms.map fun tp => ⟨tp.tok, NTSeq.append tp.seq (.map pairAct .nil)⟩
+      let epsVars := d2.vars.map fun vp => ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.map pairAct .nil)⟩
+      let seqEps := d2.eps.map (Action.actPair e1)
+      ⟨d1.label, seqTerms ++ epsTerms, seqVars ++ epsVars, seqEps⟩
+
 mutual
-/-- Compositional DGNF normalization (`flap` Fig. 4) preserving full dependent typing. -/
+/-- Compositional DGNF normalization (`flap` Fig. 4, extended to full unrestricted LL(1)). -/
 def norm [DecidableEq Tok] [Action arr]
     (st : OpenState arr Tok Payload)
     {ctx : List Type} (env : NormEnv st.ntSig ctx) :
@@ -403,11 +468,8 @@ def norm [DecidableEq Tok] [Action arr]
       let n1 : Idx s2.st.ntSig _ := s2.ren s1.val
       let n2 : Idx s2.st.ntSig _ := s2.val
       let d1 := HList.lookup n1 s2.st.nts
-      let seqTerms := d1.terms.map fun tp =>
-        ⟨tp.tok, NTSeq.append tp.seq (.cons n2 .nil)⟩
-      let seqVars := d1.vars.map fun vp =>
-        ⟨vp.targetType, vp.varId, NTSeq.append vp.seq (.cons n2 .nil)⟩
-      let s3 := freshNT s2.st ⟨d1.label, seqTerms, seqVars, none⟩
+      let d2 := HList.lookup n2 s2.st.nts
+      let s3 := freshNT s2.st (mkSeqDef d1 n2 d2)
       ⟨s3.st, Ren.comp s3.ren (Ren.comp s2.ren s1.ren), s3.val⟩
   | _, .alt _ g1 g2 =>
     let s1 := norm st env g1
