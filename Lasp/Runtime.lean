@@ -12,18 +12,50 @@ with zero `Nat` conversions, zero boxed closures, and zero `unsafe`.
 
 namespace Lasp.Runtime
 
-/-- Parse result carrying an unboxed `USize` cursor (no `Inhabited α` needed). -/
+/-- Parse result carrying an unboxed `USize` cursor on success, and `(errId, errPos)`
+    on failure so cold-path diagnostics require zero runtime re-compilation. -/
 inductive ParseRes (α : Type) where
-  | err
+  | err (errId : UInt32) (errPos : USize)
   | ok (pos : USize) (val : α)
 
-instance : Inhabited (ParseRes α) := ⟨.err⟩
+instance : Inhabited (ParseRes α) := ⟨.err 0 0⟩
+
+/-- Cold-path `ParseRes.err` constructor (`@[noinline]` keeps hot-path I-cache tiny). -/
+@[noinline] def ParseRes.mkErr {α : Type} (errId : UInt32) (errPos : USize) : ParseRes α :=
+  .err errId errPos
 
 /-- Sentinel failure offset (`len + 1`, strictly greater than `len`). -/
 @[inline] def failPos (len : USize) : USize := len + 1
 
 /-- Check whether a cursor offset represents success (`pos ≤ len`). -/
 @[inline] def isOk (pos len : USize) : Bool := pos <= len
+
+/-- Pack a unit-NT parse error `(errId, errPos)` into an unboxed `UInt64` with bit 63 set.
+    Success values are raw `pos.toUInt64` (bit 63 = `0`), so the hot-path check is a single
+    unsigned compare with zero heap allocations. -/
+@[inline] def packUnitErr (errId : UInt32) (errPos : USize) : UInt64 :=
+  (0x8000000000000000 : UInt64) |||
+  ((errId.toUInt64 &&& 0x7FFF) <<< 48) |||
+  (errPos.toUInt64 &&& 0x0000FFFFFFFFFFFF)
+
+/-- Check whether a packed unit-NT `UInt64` result represents failure (bit 63 set). -/
+@[inline] def isUnitErr (res : UInt64) : Bool :=
+  res >= (0x8000000000000000 : UInt64)
+
+/-- Extract `errId` from a packed unit-NT error `UInt64`. -/
+@[inline] def unpackUnitErrId (res : UInt64) : UInt32 :=
+  ((res >>> 48) &&& 0x7FFF).toUInt32
+
+/-- Extract `errPos` from a packed unit-NT error `UInt64`. -/
+@[inline] def unpackUnitErrPos (res : UInt64) : USize :=
+  (res &&& 0x0000FFFFFFFFFFFF).toUSize
+
+/-- Cold-path structured error builder using the precompiled static `errorTable`
+    (O(1) table lookup + single-pass line/column scan; zero runtime re-compilation). -/
+@[noinline] def mkParseError (bs : ByteArray) (errTbl : Array (List Lasp.ErrorItem))
+    (errId : UInt32) (errPos : USize) : Lasp.ParseError :=
+  let items := if h : errId.toNat < errTbl.size then errTbl[errId.toNat] else []
+  Lasp.ParseError.make bs errPos.toNat items
 
 /-- Helper lemma: if `a < b` as `USize`, then `(a + 1).toNat = a.toNat + 1` (no overflow). -/
 theorem usize_toNat_add_one {a b : USize} (h : a < b) : (a + 1).toNat = a.toNat + 1 := by

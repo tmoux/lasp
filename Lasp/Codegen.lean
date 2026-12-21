@@ -71,15 +71,17 @@ structure PlanProd where
   deriving Repr, BEq
 
 structure PlanNT where
-  ntIdx  : Nat
-  prods  : List PlanProd
-  skip   : Regex
-  reject : Regex
-  eps    : Option ActExpr
+  ntIdx   : Nat
+  errorId : Nat
+  prods   : List PlanProd
+  skip    : Regex
+  reject  : Regex
+  eps     : Option ActExpr
   deriving Repr, BEq, Inhabited
 
 structure PlanLoop where
   loopIdx : Nat
+  errorId : Nat
   step    : ActExpr
   prods   : List PlanProd
   skip    : Regex
@@ -126,6 +128,7 @@ private def eraseNTs (idx : Nat) :
   | _ :: _, .cons d ds =>
     let pnt : PlanNT :=
       { ntIdx := idx
+        errorId := d.errorId
         prods := d.prods.map eraseProd
         skip := d.skip
         reject := d.reject
@@ -138,6 +141,7 @@ private def eraseLoops (idx : Nat) :
   | _ :: _, .cons d ds =>
     let pl : PlanLoop :=
       { loopIdx := idx
+        errorId := d.errorId
         step := d.step.expr
         prods := d.prods.map eraseProd
         skip := d.skip
@@ -865,13 +869,13 @@ private def renderLiteralChecks (cs : List UInt8) (curP : String) (failExpr : St
     s!"{indent}else {failExpr}\n"
 
 /-- Render executing a `List PlanStep` starting from `(valVar, posVar)` and returning
-    either a raw `USize` (when `retUnit = true`) or `Lasp.Runtime.ParseRes <retTy>`. -/
+    either a packed unboxed `UInt64` (when `retUnit = true`) or `Lasp.Runtime.ParseRes <retTy>`. -/
 private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
     (steps : List PlanStep) (valVar posVar : String)
     (retUnit : Bool) (indent : String) (stepCounter : Nat := 0) : String :=
   match steps with
   | [] =>
-    if retUnit then s!"{indent}{posVar}\n"
+    if retUnit then s!"{indent}({posVar}).toUInt64\n"
     else s!"{indent}Lasp.Runtime.ParseRes.ok {posVar} {valVar}\n"
   | step :: rest =>
     let k := stepCounter
@@ -883,13 +887,16 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
       renderSeqSteps plan ntTys skipFB rest nextVal posVar retUnit indent (k + 1)
     | .consNT nid =>
       let subUnit := ntTys[nid]! == .unit
+      let subErrId := plan.nts[nid]!.errorId
       let nextPos := s!"p_{k}"
       let nextVal := s!"v_{k}"
-      let failExpr := if retUnit then "Lasp.Runtime.failPos len" else "Lasp.Runtime.ParseRes.err"
       match literalLeafInfo plan ntTys skipFB nid with
       | some (cs, needsSkip) =>
         let skipLine := if needsSkip then s!"{indent}let {nextPos}_s := skipWs bs len hlen {posVar}\n" else ""
         let curP := if needsSkip then s!"{nextPos}_s" else posVar
+        let failExpr :=
+          if retUnit then s!"Lasp.Runtime.packUnitErr ({subErrId} : UInt32) {curP}"
+          else s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
         skipLine ++
         renderLiteralChecks cs curP failExpr s!"lit_{k}" 0 indent fun endP ind' =>
           s!"{ind'}let {nextPos} := {endP}\n" ++
@@ -900,6 +907,9 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
         | some needsSkip =>
           let skipLine := if needsSkip then s!"{indent}let {nextPos}_s := skipWs bs len hlen {posVar}\n" else ""
           let curP := if needsSkip then s!"{nextPos}_s" else posVar
+          let failExpr :=
+            if retUnit then s!"Lasp.Runtime.packUnitErr ({subErrId} : UInt32) {curP}"
+            else s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
           let subX := s!"x_{k}"
           skipLine ++
           s!"{indent}if h_{k} : {curP} < len then\n" ++
@@ -912,23 +922,33 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
           s!"{indent}else {failExpr}\n"
         | none =>
           if subUnit then
-            s!"{indent}let {nextPos} := nt_{nid} bs len hlen {posVar}\n" ++
-            s!"{indent}if {nextPos} > len then {failExpr} else\n" ++
+            let resVar := s!"r_{k}"
+            let errProp :=
+              if retUnit then resVar
+              else s!"Lasp.Runtime.ParseRes.mkErr (Lasp.Runtime.unpackUnitErrId {resVar}) (Lasp.Runtime.unpackUnitErrPos {resVar})"
+            s!"{indent}let {resVar} := nt_{nid} bs len hlen {posVar}\n" ++
+            s!"{indent}if Lasp.Runtime.isUnitErr {resVar} then {errProp} else\n" ++
+            s!"{indent}let {nextPos} := {resVar}.toUSize\n" ++
             s!"{indent}let {nextVal} := ({valVar}, ())\n" ++
             renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit indent (k + 1)
           else
             let subX := s!"x_{k}"
+            let errProp :=
+              if retUnit then "Lasp.Runtime.packUnitErr eid epos"
+              else "Lasp.Runtime.ParseRes.mkErr eid epos"
             s!"{indent}match nt_{nid} bs len hlen {posVar} with\n" ++
-            s!"{indent}| Lasp.Runtime.ParseRes.err => {failExpr}\n" ++
+            s!"{indent}| Lasp.Runtime.ParseRes.err eid epos => {errProp}\n" ++
             s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {subX} =>\n" ++
             s!"{indent}  let {nextVal} := ({valVar}, {subX})\n" ++
             renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
     | .callLoop lid =>
       let nextPos := s!"p_{k}"
       let nextVal := s!"v_{k}"
-      let failExpr := if retUnit then "Lasp.Runtime.failPos len" else "Lasp.Runtime.ParseRes.err"
+      let errProp :=
+        if retUnit then "Lasp.Runtime.packUnitErr eid epos"
+        else "Lasp.Runtime.ParseRes.mkErr eid epos"
       s!"{indent}match loop_{lid} bs len hlen {posVar} {valVar} with\n" ++
-      s!"{indent}| Lasp.Runtime.ParseRes.err => {failExpr}\n" ++
+      s!"{indent}| Lasp.Runtime.ParseRes.err eid epos => {errProp}\n" ++
       s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {nextVal} =>\n" ++
       renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
 
@@ -938,16 +958,17 @@ private def renderNTAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
     (nt : PlanNT) (retUnit : Bool) (hasInlineSkip : Bool)
     (kind : Option AcceptKind) (startVar endVar : String) (indent : String)
     (preValVar : Option String := none) : String :=
+  let ntFail :=
+    if retUnit then s!"Lasp.Runtime.packUnitErr ({nt.errorId} : UInt32) {startVar}"
+    else s!"Lasp.Runtime.ParseRes.mkErr ({nt.errorId} : UInt32) {startVar}"
   match kind with
   | some .skip =>
     if hasInlineSkip then
       match nt.eps with
       | some e =>
-        if retUnit then s!"{indent}{startVar}\n"
+        if retUnit then s!"{indent}({startVar}).toUInt64\n"
         else s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} ({e.applySrc "()"})\n"
-      | none =>
-        if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
-        else s!"{indent}Lasp.Runtime.ParseRes.err\n"
+      | none => s!"{indent}{ntFail}\n"
     else s!"{indent}nt_{nt.ntIdx} bs len hlen {endVar}\n"
   | some (.prod i) =>
     match nt.prods[i]? with
@@ -959,17 +980,13 @@ private def renderNTAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
         let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
         s!"{indent}let tokVal := {plExpr}\n" ++
         renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit indent
-    | none =>
-      if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
-      else s!"{indent}Lasp.Runtime.ParseRes.err\n"
+    | none => s!"{indent}{ntFail}\n"
   | _ =>
     match nt.eps with
     | some e =>
-      if retUnit then s!"{indent}{startVar}\n"
+      if retUnit then s!"{indent}({startVar}).toUInt64\n"
       else s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} ({e.applySrc "()"})\n"
-    | none =>
-      if retUnit then s!"{indent}Lasp.Runtime.failPos len\n"
-      else s!"{indent}Lasp.Runtime.ParseRes.err\n"
+    | none => s!"{indent}{ntFail}\n"
 
 /-- Render the `finish` dispatcher for an NT (dispatching on winning `bestKind`, `tokStart`, `bestPos`). -/
 private def renderNTFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
@@ -978,10 +995,11 @@ private def renderNTFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
   let epsFallback :=
     match nt.eps with
     | some e =>
-      if retUnit then s!"{startVar}"
+      if retUnit then s!"({startVar}).toUInt64"
       else s!"Lasp.Runtime.ParseRes.ok {startVar} ({e.applySrc "()"})"
     | none =>
-      if retUnit then "Lasp.Runtime.failPos len" else "Lasp.Runtime.ParseRes.err"
+      if retUnit then s!"Lasp.Runtime.packUnitErr ({nt.errorId} : UInt32) {startVar}"
+      else s!"Lasp.Runtime.ParseRes.mkErr ({nt.errorId} : UInt32) {startVar}"
   let skipBranch :=
     if hasInlineSkip then ""
     else s!"{indent}| 1 => nt_{nt.ntIdx} bs len hlen {endVar}\n"
@@ -1020,12 +1038,14 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
         s!"{ind}let v_{k} := {e.applySrc vVar}\n" ++
         emitLoopSeq rest s!"v_{k}" pVar ind (k + 1)
       | .consNT nid =>
+        let subErrId := plan.nts[nid]!.errorId
         match literalLeafInfo plan ntTys skipFB nid with
         | some (cs, needsSkip) =>
           let skipLine := if needsSkip then s!"{ind}let p_{k}_s := skipWs bs len hlen {pVar}\n" else ""
           let curP := if needsSkip then s!"p_{k}_s" else pVar
+          let failExpr := s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
           skipLine ++
-          renderLiteralChecks cs curP "Lasp.Runtime.ParseRes.err" s!"llit_{k}" 0 ind fun endP ind' =>
+          renderLiteralChecks cs curP failExpr s!"llit_{k}" 0 ind fun endP ind' =>
             s!"{ind'}let p_{k} := {endP}\n" ++
             s!"{ind'}let v_{k} := ({vVar}, ())\n" ++
             emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind' (k + 1)
@@ -1034,6 +1054,7 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
           | some needsSkip =>
             let skipLine := if needsSkip then s!"{ind}let p_{k}_s := skipWs bs len hlen {pVar}\n" else ""
             let curP := if needsSkip then s!"p_{k}_s" else pVar
+            let failExpr := s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
             skipLine ++
             s!"{ind}if h_{k} : {curP} < len then\n" ++
             s!"{ind}  let b_{k} := Lasp.Runtime.getByte bs len hlen {curP} h_{k}\n" ++
@@ -1041,24 +1062,25 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
             s!"{ind}    Lasp.Runtime.scanParseUIntInline bs len hlen {curP} ({curP} + 1) b_{k} fun p_{k} x_{k} =>\n" ++
             s!"{ind}      let v_{k} := ({vVar}, x_{k})\n" ++
             emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "      ") (k + 1) ++
-            s!"{ind}  else Lasp.Runtime.ParseRes.err\n" ++
-            s!"{ind}else Lasp.Runtime.ParseRes.err\n"
+            s!"{ind}  else {failExpr}\n" ++
+            s!"{ind}else {failExpr}\n"
           | none =>
             let subUnit := ntTys[nid]! == .unit
             if subUnit then
-              s!"{ind}let p_{k} := nt_{nid} bs len hlen {pVar}\n" ++
-              s!"{ind}if p_{k} > len then Lasp.Runtime.ParseRes.err else\n" ++
+              s!"{ind}let r_{k} := nt_{nid} bs len hlen {pVar}\n" ++
+              s!"{ind}if Lasp.Runtime.isUnitErr r_{k} then Lasp.Runtime.ParseRes.mkErr (Lasp.Runtime.unpackUnitErrId r_{k}) (Lasp.Runtime.unpackUnitErrPos r_{k}) else\n" ++
+              s!"{ind}let p_{k} := r_{k}.toUSize\n" ++
               s!"{ind}let v_{k} := ({vVar}, ())\n" ++
               emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind (k + 1)
             else
               s!"{ind}match nt_{nid} bs len hlen {pVar} with\n" ++
-              s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
+              s!"{ind}| Lasp.Runtime.ParseRes.err eid epos => Lasp.Runtime.ParseRes.mkErr eid epos\n" ++
               s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} x_{k} =>\n" ++
               s!"{ind}  let v_{k} := ({vVar}, x_{k})\n" ++
               emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
       | .callLoop lid =>
         s!"{ind}match loop_{lid} bs len hlen {pVar} {vVar} with\n" ++
-        s!"{ind}| Lasp.Runtime.ParseRes.err => Lasp.Runtime.ParseRes.err\n" ++
+        s!"{ind}| Lasp.Runtime.ParseRes.err eid epos => Lasp.Runtime.ParseRes.mkErr eid epos\n" ++
         s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} v_{k} =>\n" ++
         emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
   match kind with
@@ -1747,10 +1769,23 @@ private def renderUnitDef
       finBody
     return s!"{baseIndent}partial def {prefixName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
 
+/-- Serialize an `ErrorItem` into Lean source for the static precompiled `errorTable`. -/
+private def renderErrorItem : ErrorItem → String
+  | .token s => s!"Lasp.ErrorItem.token {reprStr s}"
+  | .label s => s!"Lasp.ErrorItem.label {reprStr s}"
+  | .eof     => "Lasp.ErrorItem.eof"
+
+/-- Serialize `plan.errorTable` as a static Lean `Array (List Lasp.ErrorItem)` constant. -/
+private def renderErrorTableCmd (tbl : Array (List ErrorItem)) : String :=
+  let elems := tbl.toList.map fun items =>
+    "[" ++ String.intercalate ", " (items.map renderErrorItem) ++ "]"
+  s!"private def errorTable : Array (List Lasp.ErrorItem) := #[" ++
+  String.intercalate ", " elems ++ "]\n"
+
 /-- Generate the list of individual Lean 4 top-level commands for
-    `compile_parser <fnName> (<lex>, <gram>)`, with hoisted deduplicated DFAs
-    and Tarjan SCC-split NT/Loop definitions. -/
-def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
+    `compile_parser <fnName> (<lex>, <gram>)`, with hoisted deduplicated DFAs,
+    Tarjan SCC-split NT/Loop definitions, and zero-recompilation static `errorTable`. -/
+def generateParserCommands (fnName : String) (_lexTermSrc _gramTermSrc : String)
     (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false)
     (opts : CompileOptions := {}) : Array String × Nat :=
   let (ntTys, loopAccTys, loopElemTys) := inferPlanTypes plan startTySrc
@@ -1866,7 +1901,7 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
           totalStates := totalStates + dfa.states.size
           let retUnit := ntTys[nt.ntIdx]! == .unit
           let retTyStr :=
-            if retUnit then "USize"
+            if retUnit then "UInt64"
             else s!"Lasp.Runtime.ParseRes ({ntTys[nt.ntIdx]!.render})"
           let ntSrc ← renderUnitDef opts s!"nt_{nt.ntIdx}" "" retTyStr nt.prods dfa
             (renderNTFinish plan ntTys skipFB nt retUnit canFactorSkip)
@@ -1900,65 +1935,46 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
     return (skipCmd, sccCmds, totalStates)
   let ((skipCmd, sccCmds, totalStates), genSt) := genAction.run {}
   let startUnit := ntTys[plan.startNT]! == .unit
-  let (coldDecl, entryDecl) :=
+  let errTblCmd := renderErrorTableCmd plan.errorTable
+  let coldDecl :=
+    "@[noinline] def coldError (bs : ByteArray) (errId : UInt32) (errPos : USize) : Lasp.ParseError :=\n" ++
+    "  Lasp.Runtime.mkParseError bs errorTable errId errPos\n"
+  let entryDecl :=
     if prefixMode then
-      let cold :=
-        s!"@[noinline] def coldError (bs : ByteArray) (startPos : USize) : Except Lasp.ParseError (({startTySrc}) × USize) :=\n" ++
-        s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
-        s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
-        s!"  | Except.ok cl =>\n" ++
-        s!"    match Lasp.Typecheck.typecheck (Lasp.Rewrite.rewrite (Lasp.Hoas.toGrammar ({gramTermSrc}))) with\n" ++
-        s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs startPos.toNat [])\n" ++
-        s!"    | Except.ok cg =>\n" ++
-        s!"      match Lasp.Fusion.interpFusedPrefix (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs startPos.toNat with\n" ++
-        s!"      | Except.ok (v, p) => Except.ok (v, p.toUSize)\n" ++
-        s!"      | Except.error e => Except.error e\n"
       let runPrefix :=
         if startUnit then
-          s!"  let endPos := {nsName}.nt_{plan.startNT} bs len rfl startPos\n" ++
-          s!"  if endPos <= len then Except.ok ((), endPos)\n" ++
-          s!"  else {nsName}.coldError bs startPos\n"
+          s!"  let res := {nsName}.nt_{plan.startNT} bs len rfl startPos\n" ++
+          s!"  if Lasp.Runtime.isUnitErr res then\n" ++
+          s!"    Except.error ({nsName}.coldError bs (Lasp.Runtime.unpackUnitErrId res) (Lasp.Runtime.unpackUnitErrPos res))\n" ++
+          s!"  else Except.ok ((), res.toUSize)\n"
         else
           s!"  match {nsName}.nt_{plan.startNT} bs len rfl startPos with\n" ++
           s!"  | Lasp.Runtime.ParseRes.ok endPos val => Except.ok (val, endPos)\n" ++
-          s!"  | Lasp.Runtime.ParseRes.err => {nsName}.coldError bs startPos\n"
-      let entry :=
-        s!"def {fnName} (bs : ByteArray) (startPos : USize := 0) : Except Lasp.ParseError (({startTySrc}) × USize) :=\n" ++
-        s!"  let len := bs.usize\n" ++
-        runPrefix
-      (cold, entry)
+          s!"  | Lasp.Runtime.ParseRes.err eid epos => Except.error ({nsName}.coldError bs eid epos)\n"
+      s!"def {fnName} (bs : ByteArray) (startPos : USize := 0) : Except Lasp.ParseError (({startTySrc}) × USize) :=\n" ++
+      s!"  let len := bs.usize\n" ++
+      runPrefix
     else
-      let cold :=
-        s!"@[noinline] def coldError (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
-        s!"  match Lasp.Lexer.canonicalize ({lexTermSrc}) with\n" ++
-        s!"  | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
-        s!"  | Except.ok cl =>\n" ++
-        s!"    match Lasp.Typecheck.typecheck (Lasp.Rewrite.rewrite (Lasp.Hoas.toGrammar ({gramTermSrc}))) with\n" ++
-        s!"    | Except.error _ => Except.error (Lasp.ParseError.make bs 0 [])\n" ++
-        s!"    | Except.ok cg =>\n" ++
-        s!"      Lasp.Fusion.interpFused (Lasp.Fusion.fuse cl (Lasp.DGNFNorm.normalize cg)) bs\n"
       let runStart :=
         if startUnit then
-          s!"  let endPos := {nsName}.nt_{plan.startNT} bs len rfl 0\n" ++
-          s!"  if endPos <= len then\n" ++
-          s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
-          s!"    if finalPos == len then Except.ok ()\n" ++
-          s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
+          s!"  let res := {nsName}.nt_{plan.startNT} bs len rfl 0\n" ++
+          s!"  if Lasp.Runtime.isUnitErr res then\n" ++
+          s!"    Except.error ({nsName}.coldError bs (Lasp.Runtime.unpackUnitErrId res) (Lasp.Runtime.unpackUnitErrPos res))\n" ++
           s!"  else\n" ++
-          s!"    {nsName}.coldError bs\n"
+          s!"    let finalPos := {nsName}.skipWs bs len rfl res.toUSize\n" ++
+          s!"    if finalPos == len then Except.ok ()\n" ++
+          s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n"
         else
           s!"  match {nsName}.nt_{plan.startNT} bs len rfl 0 with\n" ++
           s!"  | Lasp.Runtime.ParseRes.ok endPos val =>\n" ++
           s!"    let finalPos := {nsName}.skipWs bs len rfl endPos\n" ++
           s!"    if finalPos == len then Except.ok val\n" ++
           s!"    else Except.error (Lasp.ParseError.make bs finalPos.toNat [Lasp.ErrorItem.eof])\n" ++
-          s!"  | Lasp.Runtime.ParseRes.err =>\n" ++
-          s!"    {nsName}.coldError bs\n"
-      let entry :=
-        s!"def {fnName} (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
-        s!"  let len := bs.usize\n" ++
-        runStart
-      (cold, entry)
+          s!"  | Lasp.Runtime.ParseRes.err eid epos =>\n" ++
+          s!"    Except.error ({nsName}.coldError bs eid epos)\n"
+      s!"def {fnName} (bs : ByteArray) : Except Lasp.ParseError ({startTySrc}) :=\n" ++
+      s!"  let len := bs.usize\n" ++
+      runStart
   -- Assemble independent top-level commands in dependency order
   let cmds : Array String := Id.run do
     let mut cmds : Array String := #[s!"namespace {nsName}\n"]
@@ -1973,6 +1989,7 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
       cmds := cmds.push dfaCmd
     for sccCmd in sccCmds do
       cmds := cmds.push sccCmd
+    cmds := cmds.push errTblCmd
     cmds := cmds.push coldDecl
     cmds := cmds.push s!"end {nsName}\n"
     cmds := cmds.push entryDecl
@@ -2012,29 +2029,25 @@ private def ppFull (e : Expr) : MetaM String := do
 
 private def elabCompileParser (prefixMode : Bool) (name : Ident) (lexTerm gramTerm : Term) :
     CommandElabM Unit := do
-  let (plan, startTySrc, lexSrc, gramSrc) ← liftTermElabM do
+  let (plan, startTySrc) ← liftTermElabM do
     let planCall ← elabTerm (← `(Lasp.Codegen.buildPlan $lexTerm $gramTerm)) none
     synthesizeSyntheticMVarsNoPostponing
     let planCall ← instantiateMVars planCall
     -- buildPlan args: Tok, DecidableEq, TokenName, Payload, α, lex, g
     let args := planCall.getAppArgs
     let αExpr := args[4]!
-    let lexExpr := args[5]!
-    let gramExpr := args[6]!
     let startTySrc ← ppFull αExpr
-    let lexSrc ← ppFull lexExpr
-    let gramSrc ← ppFull gramExpr
     let expectedTy ← mkAppM ``Except #[mkConst ``String, mkConst ``CompiledPlan]
     let evalRes ← unsafe evalExpr (Except String CompiledPlan) expectedTy planCall
     match evalRes with
     | .error errMsg =>
       throwError "lasp compile_parser failed for `{name.getId}`:\n{errMsg}"
     | .ok plan =>
-      return (plan, startTySrc, lexSrc, gramSrc)
+      return (plan, startTySrc)
   let fnName := name.getId.toString
   let maxDirect := lasp.codegen.maxDirectStates.get (← getOptions)
   let compileOpts : CompileOptions := { maxDirectStates := maxDirect }
-  let (cmds, dfaStates) := generateParserCommands fnName lexSrc gramSrc startTySrc plan prefixMode compileOpts
+  let (cmds, dfaStates) := generateParserCommands fnName "" "" startTySrc plan prefixMode compileOpts
   trace[lasp.codegen] "Generated `{fnName}`: {plan.dgnfStats.ntCount} NTs, {plan.dgnfStats.loopCount} loops, {dfaStates} DFA states, {cmds.size} commands\n{String.intercalate "\n" cmds.toList}"
   for cmdSrc in cmds do
     let inputCtx := Parser.mkInputContext cmdSrc s!"<lasp:{fnName}>"
