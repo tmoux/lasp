@@ -433,6 +433,329 @@ private def runLL1AndRewriteTests : IO Unit := do
     | .ok v => assertEq s!"unfoldNullableSeq(signedNum)({s}) == expected" v exp
     | .error e => throw <| IO.userError s!"unfoldNullableSeq failed on {s}: {e}"
 
+-- ---------------------------------------------------------------------------
+-- 9. Option B Priority, Backtracking Skip, TableDFA / TableDFA16, coldError & Pratt Tests
+-- ---------------------------------------------------------------------------
+
+inductive OptBTok where
+  | kwTrue | ident | lt | le | num
+  deriving DecidableEq, Repr
+
+instance : TokenName OptBTok where
+  tokenName
+    | .kwTrue => "'true'" | .ident => "IDENT"
+    | .lt => "'<'" | .le => "'<='" | .num => "NUM"
+
+def OptBPayload : OptBTok → Type
+  | .ident => String
+  | .num => Int
+  | _ => Unit
+
+-- Keyword `true` BEFORE `ident`, and `<` BEFORE `<=` (tests both priority & longest-match!)
+def optBLexer : StagedLexer ByteArray OptBTok OptBPayload :=
+  [ Regex.string "true" ==> emit OptBTok.kwTrue
+  , Regex.mkSeq Regex.alpha (Regex.mkStar (Regex.mkAlt Regex.alphaNum (Regex.char '_'))) ==>
+      emitWithSpan OptBTok.ident (act% fun (s : Lasp.Runtime.ByteSpan) => s.toStringUnchecked)
+  , Regex.char '<' ==> emit OptBTok.lt
+  , Regex.string "<=" ==> emit OptBTok.le
+  , Regex.plus Regex.digit ==> emitInt OptBTok.num
+  , Regex.plus Regex.space ==> skip
+  ]
+
+-- Accepts either `true` (code 100) or IDENT (code = length), followed by `<` or `<=` and NUM
+def optBFullGrammar : StagedGrammar OptBTok OptBPayload Int :=
+  let lhs : Hoas _ SAct OptBTok OptBPayload Int :=
+    (replace (tok OptBTok.kwTrue) (const% (100 : Int)))
+    <|> map (act% fun (s : String) => Int.ofNat s.length) (tok OptBTok.ident)
+  let op : Hoas _ SAct OptBTok OptBPayload Int :=
+    (replace (tok OptBTok.lt) (const% (10 : Int)))
+    <|> (replace (tok OptBTok.le) (const% (20 : Int)))
+  map (act% fun (p : (Int × Int) × Int) => p.1.1 * 1000 + p.1.2 * 10 + p.2)
+    (seq (seq lhs op) (tok OptBTok.num))
+
+-- Only accepts IDENT (so higher-priority `true` MUST be rejected, while `true_flag` MUST succeed!)
+def optBIdentOnlyGrammar : StagedGrammar OptBTok OptBPayload String :=
+  tok OptBTok.ident
+
+-- Only accepts `<` followed by NUM (so longer `<=` MUST be rejected!)
+def optBLtOnlyGrammar : StagedGrammar OptBTok OptBPayload Int :=
+  seqR (tok OptBTok.lt) (tok OptBTok.num)
+
+compile_parser parseOptBFullDirect      (optBLexer, optBFullGrammar)
+compile_parser parseOptBIdentOnlyDirect (optBLexer, optBIdentOnlyGrammar)
+compile_parser parseOptBLtOnlyDirect    (optBLexer, optBLtOnlyGrammar)
+
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parseOptBFullTable       (optBLexer, optBFullGrammar)
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parseOptBIdentOnlyTable  (optBLexer, optBIdentOnlyGrammar)
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parseOptBLtOnlyTable     (optBLexer, optBLtOnlyGrammar)
+
+-- Trailing reject rule test: `skip = "a"` vs token `"ab"`
+inductive TrailTok where
+  | x | ab
+  deriving DecidableEq, Repr
+
+instance : TokenName TrailTok where
+  tokenName | .x => "'x'" | .ab => "'ab'"
+
+def trailLexer : EnumLexer ByteArray TrailTok :=
+  [ Regex.char 'x' ==> emitEnum TrailTok.x
+  , Regex.string "ab" ==> emitEnum TrailTok.ab
+  , Regex.char 'a' ==> skip
+  ]
+
+def trailGrammar : EnumGrammar TrailTok Unit :=
+  enumTok TrailTok.x
+
+compile_parser parseTrailDirect (trailLexer, trailGrammar)
+
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parseTrailTable (trailLexer, trailGrammar)
+
+-- Skip factoring torture test: `skip = "//"` vs token `"///"` vs token `"/"`
+inductive SlashTortureTok where
+  | num | slash | tripleSlash
+  deriving DecidableEq, Repr
+
+instance : TokenName SlashTortureTok where
+  tokenName | .num => "NUM" | .slash => "'/'" | .tripleSlash => "'///'"
+
+def SlashTorturePayload : SlashTortureTok → Type
+  | .num => Int
+  | _ => Unit
+
+def slashTortureLexer : StagedLexer ByteArray SlashTortureTok SlashTorturePayload :=
+  [ Regex.plus Regex.digit ==> emitInt SlashTortureTok.num
+  , Regex.string "///" ==> emit SlashTortureTok.tripleSlash
+  , Regex.char '/' ==> emit SlashTortureTok.slash
+  , Regex.string "//" ==> skip
+  , Regex.plus Regex.space ==> skip
+  ]
+
+def slashTortureGrammar : StagedGrammar SlashTortureTok SlashTorturePayload Int :=
+  let step : Hoas _ SAct SlashTortureTok SlashTorturePayload (Int × Int) :=
+    map (act% fun (n : Int) => ((100 : Int), n)) (seqR (tok SlashTortureTok.tripleSlash) (tok SlashTortureTok.num))
+    <|> map (act% fun (n : Int) => ((10 : Int), n)) (seqR (tok SlashTortureTok.slash) (tok SlashTortureTok.num))
+    <|> map (act% fun (n : Int) => ((1 : Int), n)) (tok SlashTortureTok.num)
+  foldL1 (act% fun (p : Int × (Int × Int)) => p.1 * 1000 + p.2.1 * 10 + p.2.2)
+    (tok SlashTortureTok.num) step
+
+compile_parser parseSlashTortureDirect (slashTortureLexer, slashTortureGrammar)
+
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parseSlashTortureTable (slashTortureLexer, slashTortureGrammar)
+
+-- Precedence-climbing (`Hoas.precedenceTable` & `Hoas.exprPrec`) + `/` vs `//` vs `/* */` comments
+inductive PrecTok where
+  | num | plus | minus | star | slash | caret | bang | lp | rp
+  deriving DecidableEq, Repr
+
+instance : TokenName PrecTok where
+  tokenName
+    | .num => "NUM" | .plus => "'+'" | .minus => "'-'"
+    | .star => "'*'" | .slash => "'/'" | .caret => "'^'"
+    | .bang => "'!'" | .lp => "'('" | .rp => "')'"
+
+def PrecPayload : PrecTok → Type
+  | .num => Int
+  | _ => Unit
+
+def blockCommentRx : Regex :=
+  Regex.mkSeq (Regex.string "/*")
+    (Regex.mkSeq
+      (Regex.mkStar (Regex.mkAlt (Regex.noneOf "*") (Regex.mkSeq (Regex.plus (Regex.char '*')) (Regex.noneOf "*/"))))
+      (Regex.mkSeq (Regex.plus (Regex.char '*')) (Regex.char '/')))
+
+def precLexer : StagedLexer ByteArray PrecTok PrecPayload :=
+  [ Regex.plus Regex.digit ==> emitInt PrecTok.num
+  , Regex.char '+' ==> emit PrecTok.plus
+  , Regex.char '-' ==> emit PrecTok.minus
+  , Regex.char '*' ==> emit PrecTok.star
+  , Regex.char '/' ==> emit PrecTok.slash
+  , Regex.char '^' ==> emit PrecTok.caret
+  , Regex.char '!' ==> emit PrecTok.bang
+  , Regex.char '(' ==> emit PrecTok.lp
+  , Regex.char ')' ==> emit PrecTok.rp
+  , Regex.plus Regex.space ==> skip
+  , Regex.mkSeq (Regex.string "//") (Regex.mkStar (Regex.noneOf "\n")) ==> skip
+  , blockCommentRx ==> skip
+  ]
+
+def intPow (b e : Int) : Int :=
+  if e < 0 then 0 else b ^ e.toNat
+
+def precTableGrammar : StagedGrammar PrecTok PrecPayload Int :=
+  fix fun expr =>
+    let atom :=
+      tok PrecTok.num
+      <|> between (tok PrecTok.lp) (tok PrecTok.rp) expr
+    let preOp :=
+      replace (tok PrecTok.minus) (const% (fun (x : Int) => -x))
+    let postOp :=
+      replace (tok PrecTok.bang) (const% (fun (x : Int) => x + 1000))
+    let addOps : List (Hoas _ SAct PrecTok PrecPayload (Int → Int → Int)) :=
+      [ replace (tok PrecTok.plus)  (const% (fun (a b : Int) => a + b))
+      , replace (tok PrecTok.minus) (const% (fun (a b : Int) => a - b)) ]
+    let mulOps : List (Hoas _ SAct PrecTok PrecPayload (Int → Int → Int)) :=
+      [ replace (tok PrecTok.star)  (const% (fun (a b : Int) => a * b))
+      , replace (tok PrecTok.slash) (const% (fun (a b : Int) => a / b)) ]
+    let powOps : List (Hoas _ SAct PrecTok PrecPayload (Int → Int → Int)) :=
+      [ replace (tok PrecTok.caret) (const% intPow) ]
+    precedenceTable atom
+      [ { assoc := .left,  ops := addOps }
+      , { assoc := .left,  ops := mulOps }
+      , { assoc := .right, ops := powOps } ]
+      (prefixOp := some preOp)
+      (postfixOp := some postOp)
+
+def exprPrecSimpleGrammar : StagedGrammar PrecTok PrecPayload Int :=
+  let op : Hoas _ SAct PrecTok PrecPayload (Hoas.InfixOp Int) :=
+    replace (tok PrecTok.plus)  (const% (Hoas.InfixOp.mk 0 Hoas.Assoc.left (fun (a b : Int) => a + b)))
+    <|> replace (tok PrecTok.star) (const% (Hoas.InfixOp.mk 1 Hoas.Assoc.left (fun (a b : Int) => a * b)))
+    <|> replace (tok PrecTok.caret) (const% (Hoas.InfixOp.mk 2 Hoas.Assoc.right intPow))
+  exprPrec (tok PrecTok.num) op
+
+compile_parser parsePrecTableDirect (precLexer, precTableGrammar)
+compile_parser parseExprPrecDirect  (precLexer, exprPrecSimpleGrammar)
+
+set_option lasp.codegen.maxDirectStates 0 in
+compile_parser parsePrecTableTable  (precLexer, precTableGrammar)
+
+private def toHex2 (v : Nat) : String :=
+  let hc (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+  String.ofList [hc ((v >>> 4) &&& 0xF), hc (v &&& 0xF)]
+
+private def toHex16LE (v : Nat) : String :=
+  toHex2 (v &&& 0xFF) ++ toHex2 ((v >>> 8) &&& 0xFF)
+
+private def runPhase2OptTests : IO Unit := do
+  IO.println "=== 9. Option B Priority, Backtracking Skip, TableDFA/16, coldError & Pratt Tests ==="
+  -- (a) Option B priority & longest-match (direct == table == unstaged)
+  for (s, exp) in #[("true < 5", (100105 : Int)), ("true <= 5", (100205 : Int)),
+                    ("true_flag < 3", (9103 : Int)), ("true_flag <= 7", (9207 : Int)),
+                    ("x <= 1", (1201 : Int))] do
+    let bs := s.toUTF8
+    match parseOptBFullDirect bs, parseOptBFullTable bs, runUnstaged optBLexer optBFullGrammar bs with
+    | .ok v1, .ok v2, .ok v3 =>
+      assertEq s!"optBFull({s}) direct == expected" v1 exp
+      assertEq s!"optBFull({s}) table == expected" v2 exp
+      assertEq s!"optBFull({s}) unstaged == expected" v3 exp
+    | _, _, _ => throw <| IO.userError s!"optBFull failed on '{s}'"
+
+  -- Higher-priority reject (`true` beats `ident` at equal length), while `true_flag` succeeds
+  assertTrue "optBIdentOnly direct rejects 'true'" (!(parseOptBIdentOnlyDirect "true".toUTF8).isOk)
+  assertTrue "optBIdentOnly table rejects 'true'" (!(parseOptBIdentOnlyTable "true".toUTF8).isOk)
+  assertTrue "optBIdentOnly unstaged rejects 'true'" (!(runUnstaged optBLexer optBIdentOnlyGrammar "true".toUTF8).isOk)
+  match parseOptBIdentOnlyDirect "true_flag".toUTF8, parseOptBIdentOnlyTable "true_flag".toUTF8 with
+  | .ok v1, .ok v2 =>
+    assertEq "optBIdentOnly direct accepts 'true_flag'" v1 "true_flag"
+    assertEq "optBIdentOnly table accepts 'true_flag'" v2 "true_flag"
+  | _, _ => throw <| IO.userError "optBIdentOnly failed on 'true_flag'"
+
+  -- Longer reject (`<=` beats `<`)
+  assertTrue "optBLtOnly direct rejects '<= 1'" (!(parseOptBLtOnlyDirect "<= 1".toUTF8).isOk)
+  assertTrue "optBLtOnly table rejects '<= 1'" (!(parseOptBLtOnlyTable "<= 1".toUTF8).isOk)
+  match parseOptBLtOnlyDirect "< 42".toUTF8, parseOptBLtOnlyTable "< 42".toUTF8 with
+  | .ok v1, .ok v2 =>
+    assertEq "optBLtOnly direct accepts '< 42'" v1 (42 : Int)
+    assertEq "optBLtOnly table accepts '< 42'" v2 (42 : Int)
+  | _, _ => throw <| IO.userError "optBLtOnly failed on '< 42'"
+
+  -- (b) Trailing reject rules (`skip = "a"` vs token `"ab"`)
+  assertTrue "trail direct accepts 'xaa'" (parseTrailDirect "xaa".toUTF8).isOk
+  assertTrue "trail table accepts 'xaa'" (parseTrailTable "xaa".toUTF8).isOk
+  match parseTrailDirect "xab".toUTF8, parseTrailTable "xab".toUTF8, runUnstaged trailLexer trailGrammar "xab".toUTF8 with
+  | .error e1, .error e2, .error _ =>
+    assertEq "trail direct rejects 'xab' at offset 1" e1.offset 1
+    assertEq "trail table rejects 'xab' at offset 1" e2.offset 1
+  | _, _, _ => throw <| IO.userError "trail should reject 'xab' at offset 1"
+
+  -- (c) Backtracking-safe skip torture test (`skip = "//"` vs token `"///"` vs `"/"`)
+  let slashInput := "1 // 2 /// 3 / 4".toUTF8
+  match parseSlashTortureDirect slashInput, parseSlashTortureTable slashInput,
+        runUnstaged slashTortureLexer slashTortureGrammar slashInput with
+  | .ok v1, .ok v2, .ok v3 =>
+    assertEq "slashTorture direct == unstaged" v1 v3
+    assertEq "slashTorture table == unstaged" v2 v3
+  | _, _, _ => throw <| IO.userError "slashTorture failed on '1 // 2 /// 3 / 4'"
+
+  -- (d) `Hoas.precedenceTable` & `Hoas.exprPrec` + `/` vs `//` vs `/* */` comments
+  for (s, exp) in #[
+    ("1 + 2 * 3", (7 : Int)),
+    ("2 ^ 3 ^ 2", (512 : Int)),
+    ("100 / 5 / 2", (10 : Int)),
+    ("/* lead */ 100 / 5 // div\n + /* a * / b */ 2 * 3", (26 : Int)),
+    ("-3 + 4!", (1001 : Int)),
+    ("(1 + 2) * (3 + 4)", (21 : Int)),
+    ("--5", (5 : Int))
+  ] do
+    let bs := s.toUTF8
+    match parsePrecTableDirect bs, parsePrecTableTable bs,
+          runUnstaged precLexer precTableGrammar bs with
+    | .ok v1, .ok v2, .ok v3 =>
+      assertEq s!"precTable({s}) direct == expected" v1 exp
+      assertEq s!"precTable({s}) table == expected" v2 exp
+      assertEq s!"precTable({s}) unstaged == expected" v3 exp
+    | _, _, _ => throw <| IO.userError s!"precTable failed on '{s}'"
+
+  for (s, exp) in #[("1 + 2 * 3 ^ 2", (19 : Int)), ("2 ^ 3 ^ 2 + 1", (513 : Int))] do
+    let bs := s.toUTF8
+    match parseExprPrecDirect bs, runUnstaged precLexer exprPrecSimpleGrammar bs with
+    | .ok v1, .ok v2 =>
+      assertEq s!"exprPrec({s}) direct == expected" v1 exp
+      assertEq s!"exprPrec({s}) unstaged == expected" v2 exp
+    | _, _ => throw <| IO.userError s!"exprPrec failed on '{s}'"
+
+  -- Unterminated block comment `/*` backtracks cleanly and produces structured error
+  assertTrue "precTable direct rejects unterminated '10 / /*'" (!(parsePrecTableDirect "10 / /*".toUTF8).isOk)
+  assertTrue "precTable table rejects unterminated '10 / /*'" (!(parsePrecTableTable "10 / /*".toUTF8).isOk)
+
+  -- (e) Zero-recompilation `coldError` multi-line line/col/expected parity (direct == table)
+  let badPrec := "1 + 2\n  * /* c */ + 3".toUTF8
+  match parsePrecTableDirect badPrec, parsePrecTableTable badPrec with
+  | .error e1, .error e2 =>
+    assertEq "coldError precTable line" e1.line 2
+    assertEq "coldError precTable col" e1.column 13
+    assertEq "coldError precTable direct == table" e1 e2
+    assertTrue "coldError precTable expected non-empty" (!e1.expected.isEmpty)
+  | _, _ => throw <| IO.userError "Expected error on badPrec"
+
+  -- (f) `TableDFA16` unit test: 260 states (> 255) & tag 300 (> 255), longest-match + reject
+  -- Chain: 'a' x 258 -> accept tag 300 at state 258; then 'b' -> reject tag 2 at state 259.
+  let numStates16 := 260
+  let numClasses16 := 3 -- 0 = other, 1 = 'a' (97), 2 = 'b' (98)
+  let eqHex16 := Id.run do
+    let mut s := ""
+    for i in [0 : 256] do
+      let cls := if i == 97 then 1 else if i == 98 then 2 else 0
+      s := s ++ toHex2 cls
+    return s
+  let transHex16 := Id.run do
+    let mut s := ""
+    for st in [0 : numStates16] do
+      let d0 := 65535
+      let d1 := if st < 258 then st + 1 else 65535
+      let d2 := if st == 258 then 259 else 65535
+      s := s ++ toHex16LE d0 ++ toHex16LE d1 ++ toHex16LE d2
+    return s
+  let accHex16 := Id.run do
+    let mut s := ""
+    for st in [0 : numStates16] do
+      let tag := if st == 258 then 300 else if st == 259 then 2 else 0
+      s := s ++ toHex16LE tag
+    return s
+  let tbl16 := Lasp.Runtime.mkTableDFA16 numStates16.toUSize numClasses16.toUSize eqHex16 transHex16 accHex16
+  let a258 := (String.ofList (List.replicate 258 'a')).toUTF8
+  let a258b := (String.ofList (List.replicate 258 'a' ++ ['b'])).toUTF8
+  let r16Acc := Lasp.Runtime.runTableDFA16 tbl16 a258 a258.usize rfl 0
+  assertEq "TableDFA16 accept tag (>255)" (r16Acc >>> 48).toNat 300
+  assertEq "TableDFA16 accept endPos (>255)" (r16Acc &&& 0x0000FFFFFFFFFFFF).toNat 258
+  let r16Rej := Lasp.Runtime.runTableDFA16 tbl16 a258b a258b.usize rfl 0
+  assertEq "TableDFA16 longer reject beats shorter accept" (r16Rej >>> 48).toNat 2
+  assertEq "TableDFA16 reject endPos" (r16Rej &&& 0x0000FFFFFFFFFFFF).toNat 259
+
 def main : IO Unit := do
   runNegativeTests
   runByteSetTests
@@ -594,4 +917,5 @@ def main : IO Unit := do
   | e1, e2 =>
     throw <| IO.userError s!"HTTP head mismatch: std={e1.isOk}, lasp={e2.isOk}"
   runLL1AndRewriteTests
+  runPhase2OptTests
   IO.println "\nALL LASP TESTS PASSED!"
