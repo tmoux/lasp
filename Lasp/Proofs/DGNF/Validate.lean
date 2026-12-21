@@ -2597,17 +2597,474 @@ theorem norm_no_leftover_vars [Action arr]
       have hPh := hPost.hTyped.loopVarsArePh lid vp (by rw [hV]; exact List.Mem.head _)
       rw [hNoPh vp.varId] at hPh; cases hPh
 
-/--
-**Theorem 3.7 — Determinism (`normalize_dgnf_nodup`)**:
-Every nonterminal and loop in `DGNFNorm.normalize cg` has pairwise distinct leading
-terminal tokens (1-token deterministic dispatch).
--/
-theorem normalize_dgnf_nodup [Action arr]
+-- ---------------------------------------------------------------------------
+-- Compaction (`DGNF.inlinePureEps`, `DGNF.pruneUnreachable`, `DGNF.compact`)
+-- Preservation of Determinism (`Nodup`) and Guarded ε-Productions
+-- ---------------------------------------------------------------------------
+
+theorem lookup_buildHListOption {F : Type → Type 1} :
+    {kept : List Type} → {mk : ∀ {r}, Idx kept r → Option (F r)} →
+    {res : HList F kept} →
+    DGNF.buildHListOption kept mk = some res →
+    ∀ {r} (i : Idx kept r), mk i = some (HList.lookup i res)
+  | [], _, _, _, _, i => nomatch i
+  | _ :: rest, mk, res, hEq, _, i => by
+    unfold DGNF.buildHListOption at hEq
+    cases hx : mk .here with
+    | none => simp [hx] at hEq
+    | some x =>
+      cases hxs : DGNF.buildHListOption rest (fun j => mk (.there j)) with
+      | none => simp [hx, hxs] at hEq
+      | some xs =>
+        simp [hx, hxs] at hEq
+        subst hEq
+        cases i with
+        | here => exact hx
+        | there j => exact lookup_buildHListOption hxs j
+
+omit [DecidableEq Tok] in
+theorem projectTerms_map_tok {ns ns' ls ls' : List Type} {r : Type}
+    {pNT : ∀ {x}, Idx ns x → Option (Idx ns' x)}
+    {pLoop : ∀ {a}, Idx ls a → Option (Idx ls' a)}
+    {ts : List (TermProd ns ls arr Tok Payload r)}
+    {ts' : List (TermProd ns' ls' arr Tok Payload r)}
+    (h : DGNF.projectTerms pNT pLoop ts = some ts') :
+    ts'.map (·.tok) = ts.map (·.tok) := by
+  induction ts generalizing ts' with
+  | nil =>
+    simp only [DGNF.projectTerms, Option.some.injEq] at h
+    subst h; rfl
+  | cons tp rest ih =>
+    simp only [DGNF.projectTerms] at h
+    cases hTp : tp.project pNT pLoop with
+    | none => simp [hTp] at h
+    | some tp' =>
+      cases hR : DGNF.projectTerms pNT pLoop rest with
+      | none => simp [hTp, hR] at h
+      | some rest' =>
+        simp [hTp, hR] at h
+        subst h
+        unfold TermProd.project at hTp
+        cases hS : tp.seq.project pNT pLoop with
+        | none => simp [hS] at hTp
+        | some s' =>
+          simp [hS] at hTp
+          subst hTp
+          simp [ih hR]
+
+omit [DecidableEq Tok] in
+theorem projectTerms_mem_mp {ns ns' ls ls' : List Type} {r : Type}
+    {pNT : ∀ {x}, Idx ns x → Option (Idx ns' x)}
+    {pLoop : ∀ {a}, Idx ls a → Option (Idx ls' a)}
+    {ts : List (TermProd ns ls arr Tok Payload r)}
+    {ts' : List (TermProd ns' ls' arr Tok Payload r)}
+    (h : DGNF.projectTerms pNT pLoop ts = some ts')
+    {tp' : TermProd ns' ls' arr Tok Payload r} (hMem : tp' ∈ ts') :
+    ∃ tp ∈ ts, tp.project pNT pLoop = some tp' := by
+  induction ts generalizing ts' with
+  | nil =>
+    simp only [DGNF.projectTerms, Option.some.injEq] at h
+    subst h; cases hMem
+  | cons tp rest ih =>
+    simp only [DGNF.projectTerms] at h
+    cases hTp : tp.project pNT pLoop with
+    | none => simp [hTp] at h
+    | some tp0 =>
+      cases hR : DGNF.projectTerms pNT pLoop rest with
+      | none => simp [hTp, hR] at h
+      | some rest' =>
+        simp [hTp, hR] at h
+        subst h
+        cases hMem with
+        | head => exact ⟨tp, List.Mem.head _, hTp⟩
+        | tail _ hT =>
+          rcases ih hR hT with ⟨tp1, hM1, hP1⟩
+          exact ⟨tp1, List.Mem.tail _ hM1, hP1⟩
+
+private theorem inlinePureEps_ntFirst [Action arr] (g : DGNF arr Tok Payload α)
+    {r : Type} (nid : Idx g.ntSig r) :
+    DGNF.ntFirst (DGNF.inlinePureEps g).nts nid = DGNF.ntFirst g.nts nid := by
+  simp only [DGNF.ntFirst, DGNF.inlinePureEps, lookup_hlist_map]
+  induction (HList.lookup nid g.nts).terms with
+  | nil => rfl
+  | cons tp rest ih => simp [ih]
+
+omit [DecidableEq Tok] in
+private theorem inlinePureEps_ntNullable [Action arr] (g : DGNF arr Tok Payload α)
+    {r : Type} (nid : Idx g.ntSig r) :
+    DGNF.ntNullable (DGNF.inlinePureEps g).nts nid = DGNF.ntNullable g.nts nid := by
+  simp only [DGNF.ntNullable, DGNF.inlinePureEps, lookup_hlist_map]
+
+private theorem inlinePureEps_loopFirst [Action arr] (g : DGNF arr Tok Payload α)
+    {acc : Type} (lid : Idx g.loopSig acc) :
+    DGNF.loopFirst (DGNF.inlinePureEps g).loops lid = DGNF.loopFirst g.loops lid := by
+  have hLk := lookup_hlist_map (fun {acc} (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc) =>
+    { d with terms := d.terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload d.elem) =>
+        ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ }) lid g.loops
+  have hGo : ∀ (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc),
+      d = { (HList.lookup lid g.loops) with
+            terms := (HList.lookup lid g.loops).terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload (HList.lookup lid g.loops).elem) =>
+              ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ } →
+      d.terms.foldr (fun tp acc => TokSet.insert tp.tok acc) [] = DGNF.loopFirst g.loops lid := by
+    intro d hd; subst hd
+    simp only [DGNF.loopFirst]
+    induction (HList.lookup lid g.loops).terms with
+    | nil => rfl
+    | cons tp rest ih => simp [ih]
+  exact hGo _ hLk
+
+private theorem inlinePureEps_seqFirst [Action arr] (g : DGNF arr Tok Payload α) :
+    {x y : Type} → (s : NTSeq g.ntSig g.loopSig arr x y) →
+    DGNF.seqFirst (DGNF.inlinePureEps g).nts (DGNF.inlinePureEps g).loops (DGNF.inlinePureEpsSeq g.nts s) =
+      DGNF.seqFirst g.nts g.loops s
+  | _, _, .nil => rfl
+  | _, _, .map _ rest => inlinePureEps_seqFirst g rest
+  | _, _, .loop lid rest => by
+    simp only [DGNF.inlinePureEpsSeq, DGNF.seqFirst, inlinePureEps_loopFirst, inlinePureEps_seqFirst g rest]
+  | _, _, .cons nid rest => by
+    simp only [DGNF.inlinePureEpsSeq]
+    cases hT : (HList.lookup nid g.nts).terms with
+    | nil =>
+      cases hE : (HList.lookup nid g.nts).eps with
+      | none =>
+        simp only [DGNF.seqFirst, inlinePureEps_ntFirst, inlinePureEps_ntNullable,
+          inlinePureEps_seqFirst g rest]
+      | some e =>
+        simp only [DGNF.seqFirst, DGNF.ntFirst, DGNF.ntNullable, hT, hE,
+          List.foldr_nil, Option.isSome_some, ↓reduceIte, TokSet.union,
+          inlinePureEps_seqFirst g rest]
+    | cons _ _ =>
+      simp only [DGNF.seqFirst, inlinePureEps_ntFirst, inlinePureEps_ntNullable,
+        inlinePureEps_seqFirst g rest]
+
+private theorem inlinePureEps_checkSeqGuarded [Action arr] [TokenName Tok]
+    (g : DGNF arr Tok Payload α) (owner : Nat) :
+    {x y : Type} → (s : NTSeq g.ntSig g.loopSig arr x y) →
+    DGNF.checkSeqGuarded (DGNF.inlinePureEps g).nts (DGNF.inlinePureEps g).loops owner
+        (DGNF.inlinePureEpsSeq g.nts s) =
+      DGNF.checkSeqGuarded g.nts g.loops owner s
+  | _, _, .nil => rfl
+  | _, _, .map _ rest => inlinePureEps_checkSeqGuarded g owner rest
+  | _, _, .loop lid rest => by
+    simp only [DGNF.inlinePureEpsSeq, DGNF.checkSeqGuarded, inlinePureEps_loopFirst,
+      inlinePureEps_seqFirst, inlinePureEps_checkSeqGuarded g owner rest]
+  | _, _, .cons nid rest => by
+    simp only [DGNF.inlinePureEpsSeq]
+    cases hT : (HList.lookup nid g.nts).terms with
+    | nil =>
+      cases hE : (HList.lookup nid g.nts).eps with
+      | none =>
+        simp only [DGNF.checkSeqGuarded, inlinePureEps_ntFirst, inlinePureEps_ntNullable,
+          inlinePureEps_seqFirst, inlinePureEps_checkSeqGuarded g owner rest]
+      | some e =>
+        simp only [DGNF.checkSeqGuarded, DGNF.ntFirst, DGNF.ntNullable, hT, hE,
+          List.foldr_nil, Option.isSome_some, ↓reduceIte, TokSet.inter, List.filter_nil,
+          List.map_nil, List.nil_append, inlinePureEps_checkSeqGuarded g owner rest]
+    | cons _ _ =>
+      simp only [DGNF.checkSeqGuarded, inlinePureEps_ntFirst, inlinePureEps_ntNullable,
+        inlinePureEps_seqFirst, inlinePureEps_checkSeqGuarded g owner rest]
+
+private theorem subSig_project_seqFirst
+    {ns ls : List Type}
+    (subNT : DGNF.SubSig ns) (subLoop : DGNF.SubSig ls)
+    (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
+    (loops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
+    (nts' : HList (ClosedNTDef subNT.kept subLoop.kept arr Tok Payload) subNT.kept)
+    (loops' : HList (ClosedLoopDef subNT.kept subLoop.kept arr Tok Payload) subLoop.kept)
+    (hNTF : ∀ {r} (nid' : Idx subNT.kept r),
+      DGNF.ntFirst nts' nid' = DGNF.ntFirst nts (subNT.embed nid'))
+    (hNTN : ∀ {r} (nid' : Idx subNT.kept r),
+      DGNF.ntNullable nts' nid' = DGNF.ntNullable nts (subNT.embed nid'))
+    (hLF : ∀ {acc} (lid' : Idx subLoop.kept acc),
+      DGNF.loopFirst loops' lid' = DGNF.loopFirst loops (subLoop.embed lid')) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → (s' : NTSeq subNT.kept subLoop.kept arr x y) →
+    s.project subNT.proj subLoop.proj = some s' →
+    DGNF.seqFirst nts' loops' s' = DGNF.seqFirst nts loops s := by
+  intro x y s
+  induction s with
+  | nil =>
+    intro s' h; simp only [NTSeq.project, Option.some.injEq] at h; subst h; rfl
+  | map _ rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hR : rest.project subNT.proj subLoop.proj with
+    | none => simp [hR] at h
+    | some rest' =>
+      simp [hR] at h; subst h
+      exact ih rest' hR
+  | cons nid rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hN : subNT.proj nid with
+    | none => simp [hN] at h
+    | some nid' =>
+      cases hR : rest.project subNT.proj subLoop.proj with
+      | none => simp [hN, hR] at h
+      | some rest' =>
+        simp [hN, hR] at h; subst h
+        have hEmb := subNT.embed_proj nid nid' hN
+        simp only [DGNF.seqFirst, hNTF nid', hNTN nid', hEmb, ih rest' hR]
+  | loop lid rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hL : subLoop.proj lid with
+    | none => simp [hL] at h
+    | some lid' =>
+      cases hR : rest.project subNT.proj subLoop.proj with
+      | none => simp [hL, hR] at h
+      | some rest' =>
+        simp [hL, hR] at h; subst h
+        have hEmb := subLoop.embed_proj lid lid' hL
+        simp only [DGNF.seqFirst, hLF lid', hEmb, ih rest' hR]
+
+private theorem subSig_project_checkSeqGuarded [TokenName Tok]
+    {ns ls : List Type}
+    (subNT : DGNF.SubSig ns) (subLoop : DGNF.SubSig ls)
+    (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns)
+    (loops : HList (ClosedLoopDef ns ls arr Tok Payload) ls)
+    (nts' : HList (ClosedNTDef subNT.kept subLoop.kept arr Tok Payload) subNT.kept)
+    (loops' : HList (ClosedLoopDef subNT.kept subLoop.kept arr Tok Payload) subLoop.kept)
+    (hNTF : ∀ {r} (nid' : Idx subNT.kept r), DGNF.ntFirst nts' nid' = DGNF.ntFirst nts (subNT.embed nid'))
+    (hNTN : ∀ {r} (nid' : Idx subNT.kept r), DGNF.ntNullable nts' nid' = DGNF.ntNullable nts (subNT.embed nid'))
+    (hLF : ∀ {acc} (lid' : Idx subLoop.kept acc), DGNF.loopFirst loops' lid' = DGNF.loopFirst loops (subLoop.embed lid'))
+    (owner : Nat) :
+    {x y : Type} → (s : NTSeq ns ls arr x y) → (s' : NTSeq subNT.kept subLoop.kept arr x y) →
+    s.project subNT.proj subLoop.proj = some s' →
+    DGNF.checkSeqGuarded nts' loops' owner s' = DGNF.checkSeqGuarded nts loops owner s := by
+  have hSF : ∀ {x y} (s : NTSeq ns ls arr x y) (s' : NTSeq subNT.kept subLoop.kept arr x y),
+      s.project subNT.proj subLoop.proj = some s' →
+      DGNF.seqFirst nts' loops' s' = DGNF.seqFirst nts loops s :=
+    fun s s' h => subSig_project_seqFirst subNT subLoop nts loops nts' loops' hNTF hNTN hLF s s' h
+  intro x y s
+  induction s with
+  | nil =>
+    intro s' h; simp only [NTSeq.project, Option.some.injEq] at h; subst h; rfl
+  | map _ rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hR : rest.project subNT.proj subLoop.proj with
+    | none => simp [hR] at h
+    | some rest' =>
+      simp [hR] at h; subst h
+      exact ih rest' hR
+  | cons nid rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hN : subNT.proj nid with
+    | none => simp [hN] at h
+    | some nid' =>
+      cases hR : rest.project subNT.proj subLoop.proj with
+      | none => simp [hN, hR] at h
+      | some rest' =>
+        simp [hN, hR] at h; subst h
+        have hEmb := subNT.embed_proj nid nid' hN
+        simp only [DGNF.checkSeqGuarded, hNTF nid', hNTN nid', hEmb, hSF rest rest' hR, ih rest' hR]
+  | loop lid rest ih =>
+    intro s' h
+    simp only [NTSeq.project] at h
+    cases hL : subLoop.proj lid with
+    | none => simp [hL] at h
+    | some lid' =>
+      cases hR : rest.project subNT.proj subLoop.proj with
+      | none => simp [hL, hR] at h
+      | some rest' =>
+        simp [hL, hR] at h; subst h
+        have hEmb := subLoop.embed_proj lid lid' hL
+        simp only [DGNF.checkSeqGuarded, hLF lid', hEmb, hSF rest rest' hR, ih rest' hR]
+
+theorem pruneUnreachable_preserves_nodup_and_guarded [TokenName Tok]
+    {α : Type} (g : DGNF arr Tok Payload α)
+    (hNdNT : ∀ {r} (nid : Idx g.ntSig r), ((HList.lookup nid g.nts).terms.map (·.tok)).Nodup)
+    (hNdLoop : ∀ {acc} (lid : Idx g.loopSig acc), ((HList.lookup lid g.loops).terms.map (·.tok)).Nodup)
+    (hGuNT : ∀ {r} (nid : Idx g.ntSig r) tp, tp ∈ (HList.lookup nid g.nts).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = [])
+    (hGuLoop : ∀ {acc} (lid : Idx g.loopSig acc) tp, tp ∈ (HList.lookup lid g.loops).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) :
+    let g' := DGNF.pruneUnreachable g
+    (∀ {r} (nid : Idx g'.ntSig r), ((HList.lookup nid g'.nts).terms.map (·.tok)).Nodup) ∧
+    (∀ {acc} (lid : Idx g'.loopSig acc), ((HList.lookup lid g'.loops).terms.map (·.tok)).Nodup) ∧
+    (∀ {r} (nid : Idx g'.ntSig r) tp, tp ∈ (HList.lookup nid g'.nts).terms →
+      ∀ owner, DGNF.checkSeqGuarded g'.nts g'.loops owner tp.seq = []) ∧
+    (∀ {acc} (lid : Idx g'.loopSig acc) tp, tp ∈ (HList.lookup lid g'.loops).terms →
+      ∀ owner, DGNF.checkSeqGuarded g'.nts g'.loops owner tp.seq = []) := by
+  dsimp only [DGNF.pruneUnreachable]
+  let subNT := DGNF.SubSig.ofMask g.ntSig (DGNF.computeReachable g).1
+  let subLoop := DGNF.SubSig.ofMask g.loopSig (DGNF.computeReachable g).2
+  change
+    (∀ {r} (nid : Idx ((do
+        let start' ← subNT.proj g.start
+        let nts' ← DGNF.buildHListOption subNT.kept (fun i =>
+          DGNF.projectNTDef subNT.proj subLoop.proj (HList.lookup (subNT.embed i) g.nts))
+        let loops' ← DGNF.buildHListOption subLoop.kept (fun i =>
+          DGNF.projectLoopDef subNT.proj subLoop.proj (HList.lookup (subLoop.embed i) g.loops))
+        return ({ ntSig := subNT.kept, loopSig := subLoop.kept, start := start', nts := nts', loops := loops' } : DGNF arr Tok Payload α)).getD g).ntSig r), _) ∧ _
+  cases hStart : subNT.proj g.start with
+  | none =>
+    simp only [bind, Option.bind, Option.getD]
+    exact ⟨hNdNT, hNdLoop, hGuNT, hGuLoop⟩
+  | some start' =>
+    cases hNTs : DGNF.buildHListOption subNT.kept (fun i =>
+        DGNF.projectNTDef subNT.proj subLoop.proj (HList.lookup (subNT.embed i) g.nts)) with
+    | none =>
+      simp only [bind, Option.bind, Option.getD]
+      exact ⟨hNdNT, hNdLoop, hGuNT, hGuLoop⟩
+    | some nts' =>
+      cases hLoops : DGNF.buildHListOption subLoop.kept (fun i =>
+          DGNF.projectLoopDef subNT.proj subLoop.proj (HList.lookup (subLoop.embed i) g.loops)) with
+      | none =>
+        simp only [bind, Option.bind, Option.getD]
+        exact ⟨hNdNT, hNdLoop, hGuNT, hGuLoop⟩
+      | some loops' =>
+        simp only [bind, Option.bind, pure, Option.getD]
+        have hNTDef : ∀ {r} (nid' : Idx subNT.kept r),
+            DGNF.projectNTDef subNT.proj subLoop.proj (HList.lookup (subNT.embed nid') g.nts) =
+              some (HList.lookup nid' nts') := fun nid' => lookup_buildHListOption hNTs nid'
+        have hLoopDef : ∀ {acc} (lid' : Idx subLoop.kept acc),
+            DGNF.projectLoopDef subNT.proj subLoop.proj (HList.lookup (subLoop.embed lid') g.loops) =
+              some (HList.lookup lid' loops') := fun lid' => lookup_buildHListOption hLoops lid'
+        have hNTF : ∀ {r} (nid' : Idx subNT.kept r),
+            DGNF.ntFirst nts' nid' = DGNF.ntFirst g.nts (subNT.embed nid') := by
+          intro r nid'
+          have hd := hNTDef nid'
+          unfold DGNF.projectNTDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subNT.embed nid') g.nts).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            have hTok := projectTerms_map_tok hT
+            simp only [DGNF.ntFirst, ← hd]
+            have hFold : ∀ {T1 T2 : Type 1} (f1 : T1 → Tok) (f2 : T2 → Tok) (l1 : List T1) (l2 : List T2),
+                l1.map f1 = l2.map f2 →
+                l1.foldr (fun x acc => TokSet.insert (f1 x) acc) [] =
+                l2.foldr (fun x acc => TokSet.insert (f2 x) acc) [] := by
+              intro T1 T2 f1 f2 l1
+              induction l1 with
+              | nil => intro l2 h; cases l2 <;> simp at h ⊢
+              | cons a as ih =>
+                intro l2 h; cases l2 with
+                | nil => simp at h
+                | cons b bs =>
+                  simp only [List.map_cons, List.cons.injEq] at h
+                  simp only [List.foldr_cons, h.1, ih bs h.2]
+            exact hFold TermProd.tok TermProd.tok ts' _ hTok
+        have hNTN : ∀ {r} (nid' : Idx subNT.kept r),
+            DGNF.ntNullable nts' nid' = DGNF.ntNullable g.nts (subNT.embed nid') := by
+          intro r nid'
+          have hd := hNTDef nid'
+          unfold DGNF.projectNTDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subNT.embed nid') g.nts).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            simp only [DGNF.ntNullable, ← hd]
+        have hLF : ∀ {acc} (lid' : Idx subLoop.kept acc),
+            DGNF.loopFirst loops' lid' = DGNF.loopFirst g.loops (subLoop.embed lid') := by
+          intro acc lid'
+          have hd := hLoopDef lid'
+          unfold DGNF.projectLoopDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subLoop.embed lid') g.loops).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            have hTok := projectTerms_map_tok hT
+            have hGo : ∀ (d : ClosedLoopDef subNT.kept subLoop.kept arr Tok Payload acc),
+                d = { label := (HList.lookup (subLoop.embed lid') g.loops).label
+                      elem := (HList.lookup (subLoop.embed lid') g.loops).elem
+                      step := (HList.lookup (subLoop.embed lid') g.loops).step
+                      terms := ts' } →
+                d.terms.foldr (fun tp acc => TokSet.insert tp.tok acc) [] =
+                  DGNF.loopFirst g.loops (subLoop.embed lid') := by
+              intro d hEqD; subst hEqD
+              simp only [DGNF.loopFirst]
+              have hFold : ∀ {T1 T2 : Type 1} (f1 : T1 → Tok) (f2 : T2 → Tok) (l1 : List T1) (l2 : List T2),
+                  l1.map f1 = l2.map f2 →
+                  l1.foldr (fun x acc => TokSet.insert (f1 x) acc) [] =
+                  l2.foldr (fun x acc => TokSet.insert (f2 x) acc) [] := by
+                intro T1 T2 f1 f2 l1
+                induction l1 with
+                | nil => intro l2 h; cases l2 <;> simp at h ⊢
+                | cons a as ih =>
+                  intro l2 h; cases l2 with
+                  | nil => simp at h
+                  | cons b bs =>
+                    simp only [List.map_cons, List.cons.injEq] at h
+                    simp only [List.foldr_cons, h.1, ih bs h.2]
+              exact hFold TermProd.tok TermProd.tok ts' _ hTok
+            exact hGo (HList.lookup lid' loops') hd.symm
+        refine ⟨?_, ?_, ?_, ?_⟩
+        · intro r nid'
+          have hd := hNTDef nid'
+          unfold DGNF.projectNTDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subNT.embed nid') g.nts).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            rw [← hd]
+            dsimp only
+            rw [projectTerms_map_tok hT]
+            exact hNdNT (subNT.embed nid')
+        · intro acc lid'
+          have hd := hLoopDef lid'
+          unfold DGNF.projectLoopDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subLoop.embed lid') g.loops).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            rw [← hd]
+            dsimp only
+            rw [projectTerms_map_tok hT]
+            exact hNdLoop (subLoop.embed lid')
+        · intro r nid' tp' hMem owner
+          have hd := hNTDef nid'
+          unfold DGNF.projectNTDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subNT.embed nid') g.nts).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            rw [← hd] at hMem
+            rcases projectTerms_mem_mp hT hMem with ⟨tp, hTp, hProj⟩
+            unfold TermProd.project at hProj
+            cases hS : tp.seq.project subNT.proj subLoop.proj with
+            | none => simp [hS] at hProj
+            | some s' =>
+              simp [hS] at hProj
+              subst hProj
+              rw [subSig_project_checkSeqGuarded subNT subLoop g.nts g.loops nts' loops' hNTF hNTN hLF owner tp.seq s' hS]
+              exact hGuNT (subNT.embed nid') tp hTp owner
+        · intro acc lid' tp' hMem owner
+          have hd := hLoopDef lid'
+          unfold DGNF.projectLoopDef at hd
+          cases hT : DGNF.projectTerms subNT.proj subLoop.proj (HList.lookup (subLoop.embed lid') g.loops).terms with
+          | none => simp [hT] at hd
+          | some ts' =>
+            simp [hT] at hd
+            have hGo : ∀ (d : ClosedLoopDef subNT.kept subLoop.kept arr Tok Payload acc),
+                d = { label := (HList.lookup (subLoop.embed lid') g.loops).label
+                      elem := (HList.lookup (subLoop.embed lid') g.loops).elem
+                      step := (HList.lookup (subLoop.embed lid') g.loops).step
+                      terms := ts' } →
+                ∀ (tp0 : TermProd subNT.kept subLoop.kept arr Tok Payload d.elem),
+                  tp0 ∈ d.terms →
+                  DGNF.checkSeqGuarded nts' loops' owner tp0.seq = [] := by
+              intro d hEqD tp0 hM0
+              subst hEqD
+              rcases projectTerms_mem_mp hT hM0 with ⟨tp, hTp, hProj⟩
+              unfold TermProd.project at hProj
+              cases hS : tp.seq.project subNT.proj subLoop.proj with
+              | none => simp [hS] at hProj
+              | some s' =>
+                simp [hS] at hProj
+                subst hProj
+                rw [subSig_project_checkSeqGuarded subNT subLoop g.nts g.loops nts' loops' hNTF hNTN hLF owner tp.seq s' hS]
+                exact hGuLoop (subLoop.embed lid') tp hTp owner
+            exact hGo (HList.lookup lid' loops') hd.symm tp' hMem
+
+private theorem normalizeRaw_dgnf_nodup [Action arr]
     {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
-    let g := DGNFNorm.normalize cg
+    let g := DGNFNorm.normalizeRaw cg
     (∀ {r} (nid : Idx g.ntSig r), ((HList.lookup nid g.nts).terms.map (·.tok)).Nodup) ∧
     (∀ {acc} (lid : Idx g.loopSig acc), ((HList.lookup lid g.loops).terms.map (·.tok)).Nodup) := by
-  dsimp only [DGNFNorm.normalize]
+  dsimp only [DGNFNorm.normalizeRaw]
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := DGNFNorm.norm initSt .nil cg.ann
   have hInitEnv : EnvTyped initSt (NTPred.empty []) NTTypeMap.empty .nil .nil :=
@@ -2627,19 +3084,14 @@ theorem normalize_dgnf_nodup [Action arr]
       exact (hPost.hTyped.loopsTyped lid).termsNodup
     exact hGo _ (closeLoops_lookup_val res.st.loops lid)
 
-/--
-**Theorem 3.7 — Guarded ε-productions (`normalize_dgnf_guarded_eps`)**:
-In every production sequence of `DGNFNorm.normalize cg`, every nullable nonterminal
-and every loop has its `FIRST` set disjoint from the `FIRST` set of its continuation.
--/
-theorem normalize_dgnf_guarded_eps [Action arr] [TokenName Tok]
+private theorem normalizeRaw_dgnf_guarded_eps [Action arr] [TokenName Tok]
     {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
-    let g := DGNFNorm.normalize cg
+    let g := DGNFNorm.normalizeRaw cg
     (∀ {r} (nid : Idx g.ntSig r) tp, tp ∈ (HList.lookup nid g.nts).terms →
       ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) ∧
     (∀ {acc} (lid : Idx g.loopSig acc) tp, tp ∈ (HList.lookup lid g.loops).terms →
       ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) := by
-  dsimp only [DGNFNorm.normalize]
+  dsimp only [DGNFNorm.normalizeRaw]
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
   let res := DGNFNorm.norm initSt .nil cg.ann
   have hInitEnv : EnvTyped initSt (NTPred.empty []) NTTypeMap.empty .nil .nil :=
@@ -2661,6 +3113,96 @@ theorem normalize_dgnf_guarded_eps [Action arr] [TokenName Tok]
       have hV := ((hPost.hTyped.loopsTyped lid).termsValid tp' hM').1
       exact checkSeqGuarded_eq_nil hPost.hTyped owner tp'.seq (c := tp'.tok) (by simp [Tp.tTok, TokSet.mem]) hV
     exact hGo _ (closeLoops_lookup_val res.st.loops lid) tp hM
+
+private theorem inlinePureEps_preserves_nodup_and_guarded [Action arr] [TokenName Tok]
+    {α : Type} (g : DGNF arr Tok Payload α)
+    (hNdNT : ∀ {r} (nid : Idx g.ntSig r), ((HList.lookup nid g.nts).terms.map (·.tok)).Nodup)
+    (hNdLoop : ∀ {acc} (lid : Idx g.loopSig acc), ((HList.lookup lid g.loops).terms.map (·.tok)).Nodup)
+    (hGuNT : ∀ {r} (nid : Idx g.ntSig r) tp, tp ∈ (HList.lookup nid g.nts).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = [])
+    (hGuLoop : ∀ {acc} (lid : Idx g.loopSig acc) tp, tp ∈ (HList.lookup lid g.loops).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) :
+    let g' := DGNF.inlinePureEps g
+    (∀ {r} (nid : Idx g'.ntSig r), ((HList.lookup nid g'.nts).terms.map (·.tok)).Nodup) ∧
+    (∀ {acc} (lid : Idx g'.loopSig acc), ((HList.lookup lid g'.loops).terms.map (·.tok)).Nodup) ∧
+    (∀ {r} (nid : Idx g'.ntSig r) tp, tp ∈ (HList.lookup nid g'.nts).terms →
+      ∀ owner, DGNF.checkSeqGuarded g'.nts g'.loops owner tp.seq = []) ∧
+    (∀ {acc} (lid : Idx g'.loopSig acc) tp, tp ∈ (HList.lookup lid g'.loops).terms →
+      ∀ owner, DGNF.checkSeqGuarded g'.nts g'.loops owner tp.seq = []) := by
+  dsimp only [DGNF.inlinePureEps]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro r nid
+    rw [lookup_hlist_map]
+    simpa [List.map_map, Function.comp_def] using hNdNT nid
+  · intro acc lid
+    have hLk := lookup_hlist_map (fun {acc} (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc) =>
+      { d with terms := d.terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload d.elem) =>
+          ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ }) lid g.loops
+    have hGo : ∀ (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc),
+        d = { (HList.lookup lid g.loops) with
+              terms := (HList.lookup lid g.loops).terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload (HList.lookup lid g.loops).elem) =>
+                ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ } →
+        (d.terms.map (·.tok)).Nodup := by
+      intro d hd; subst hd
+      simpa [List.map_map, Function.comp_def] using hNdLoop lid
+    exact hGo _ hLk
+  · intro r nid tp' hM owner
+    rw [lookup_hlist_map] at hM
+    rcases List.mem_map.mp hM with ⟨tp, hTp, rfl⟩
+    change DGNF.checkSeqGuarded (DGNF.inlinePureEps g).nts (DGNF.inlinePureEps g).loops owner _ = []
+    rw [inlinePureEps_checkSeqGuarded g owner tp.seq]
+    exact hGuNT nid tp hTp owner
+  · intro acc lid tp' hM owner
+    have hLk := lookup_hlist_map (fun {acc} (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc) =>
+      { d with terms := d.terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload d.elem) =>
+          ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ }) lid g.loops
+    have hGo : ∀ (d : ClosedLoopDef g.ntSig g.loopSig arr Tok Payload acc),
+        d = { (HList.lookup lid g.loops) with
+              terms := (HList.lookup lid g.loops).terms.map fun (tp : TermProd g.ntSig g.loopSig arr Tok Payload (HList.lookup lid g.loops).elem) =>
+                ⟨tp.tok, DGNF.inlinePureEpsSeq g.nts tp.seq⟩ } →
+        ∀ (tp0 : TermProd g.ntSig g.loopSig arr Tok Payload d.elem),
+          tp0 ∈ d.terms →
+          DGNF.checkSeqGuarded (DGNF.inlinePureEps g).nts (DGNF.inlinePureEps g).loops owner tp0.seq = [] := by
+      intro d hd tp0 hM0; subst hd
+      rcases List.mem_map.mp hM0 with ⟨tp, hTp, rfl⟩
+      rw [inlinePureEps_checkSeqGuarded g owner tp.seq]
+      exact hGuLoop lid tp hTp owner
+    exact hGo _ hLk tp' hM
+
+/--
+**Theorem 3.7 — Determinism (`normalize_dgnf_nodup`)**:
+Every nonterminal and loop in `DGNFNorm.normalize cg` (including after `DGNF.compact`)
+has pairwise distinct leading terminal tokens (1-token deterministic dispatch).
+-/
+theorem normalize_dgnf_nodup [Action arr] [TokenName Tok]
+    {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
+    let g := DGNFNorm.normalize cg
+    (∀ {r} (nid : Idx g.ntSig r), ((HList.lookup nid g.nts).terms.map (·.tok)).Nodup) ∧
+    (∀ {acc} (lid : Idx g.loopSig acc), ((HList.lookup lid g.loops).terms.map (·.tok)).Nodup) := by
+  have ⟨hNdNT, hNdLoop⟩ := normalizeRaw_dgnf_nodup cg
+  have ⟨hGuNT, hGuLoop⟩ := normalizeRaw_dgnf_guarded_eps cg
+  have ⟨h1, h2, h3, h4⟩ := inlinePureEps_preserves_nodup_and_guarded _ hNdNT hNdLoop hGuNT hGuLoop
+  have ⟨p1, p2, _, _⟩ := pruneUnreachable_preserves_nodup_and_guarded _ h1 h2 h3 h4
+  exact ⟨p1, p2⟩
+
+/--
+**Theorem 3.7 — Guarded ε-productions (`normalize_dgnf_guarded_eps`)**:
+In every production sequence of `DGNFNorm.normalize cg` (including after `DGNF.compact`),
+every nullable nonterminal and every loop has its `FIRST` set disjoint from the `FIRST`
+set of its continuation.
+-/
+theorem normalize_dgnf_guarded_eps [Action arr] [TokenName Tok]
+    {α : Type} (cg : CheckedGrammar arr Tok Payload α) :
+    let g := DGNFNorm.normalize cg
+    (∀ {r} (nid : Idx g.ntSig r) tp, tp ∈ (HList.lookup nid g.nts).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) ∧
+    (∀ {acc} (lid : Idx g.loopSig acc) tp, tp ∈ (HList.lookup lid g.loops).terms →
+      ∀ owner, DGNF.checkSeqGuarded g.nts g.loops owner tp.seq = []) := by
+  have ⟨hNdNT, hNdLoop⟩ := normalizeRaw_dgnf_nodup cg
+  have ⟨hGuNT, hGuLoop⟩ := normalizeRaw_dgnf_guarded_eps cg
+  have ⟨h1, h2, h3, h4⟩ := inlinePureEps_preserves_nodup_and_guarded _ hNdNT hNdLoop hGuNT hGuLoop
+  have ⟨_, _, p3, p4⟩ := pruneUnreachable_preserves_nodup_and_guarded _ h1 h2 h3 h4
+  exact ⟨p3, p4⟩
 
 /--
 **Theorem 3.7 — Formal DGNF Validation (`normalize_validate_nil`)**:
