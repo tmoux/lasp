@@ -670,10 +670,18 @@ private def hasSkipPrefixConflict (skipR nonSkipR : Regex) (maxStates : Nat := 1
 -- 5. Lean 4 Source Code Generation
 -- ---------------------------------------------------------------------------
 
+/-- Configurable options for staged DFA code generation. -/
+structure CompileOptions where
+  /-- Maximum DFA state count emitted as direct Lean code; larger DFAs compile
+      to compact L1-resident byte-table DFAs driven by `Lasp.Runtime.runTableDFA`. -/
+  maxDirectStates : Nat := 16
+  deriving Repr, BEq, Inhabited
+
 private structure GenState where
   luts       : Array (String × ByteSet) := #[]
   nibbleLuts : Array (String × ByteSet) := #[]
   dfaCache   : Std.HashMap CompiledDFA String := {}
+  dfaTblCmds : Array String := #[]
   dfaCmds    : Array String := #[]
 
 private abbrev GenM := StateM GenState
@@ -1481,8 +1489,164 @@ private def renderHoistedDirectDFA (dfaName : String) (dfa : CompiledDFA) : GenM
     out := out ++ (← renderEntry entryHdr)
     return out
 
-/-- Intern a minimized `CompiledDFA` into the deduplicated hoisted scanner table, returning its name. -/
-private def internHoistedDFA (dfa : CompiledDFA) : GenM String := do
+/-- Hex-encode a `ByteArray` into lowercase ASCII hex digits (2 chars per byte). -/
+private def bytesToHex (bs : ByteArray) : String := Id.run do
+  let hexChar (n : UInt8) : Char :=
+    if n < 10 then Char.ofNat (48 + n.toNat) else Char.ofNat (87 + n.toNat)
+  let mut out : Array Char := Array.mkEmpty (bs.size * 2)
+  for i in [0 : bs.size] do
+    let b := bs[i]!
+    out := out.push (hexChar (b >>> 4))
+    out := out.push (hexChar (b &&& 0x0F))
+  return String.ofList out.toList
+
+/-- Emit a compact byte-table DFA (`TableDFA` for `< 255` states/tags, or `TableDFA16`
+    fallback) with column-merged minimal byte equivalence classes.
+    Returns `(tableDefCmd, scannerDefCmd)`. -/
+private def renderHoistedTableDFA (dfaName : String) (tblName : String) (dfa : CompiledDFA) :
+    String × String := Id.run do
+  let n := dfa.states.size
+  let (rawClasses, repBytes) := dfaByteClasses dfa
+  let rawK := rawClasses.size
+  -- Build raw transition table `rawTrans[s * rawK + c]` (sentinel `n` = dead)
+  let mut rawTrans : Array Nat := Array.replicate (n * rawK) n
+  for s in [0 : n] do
+    let st := dfa.states[s]!
+    let rowBase := s * rawK
+    for c in [0 : rawK] do
+      let b := repBytes[c]!
+      let dst? : Option Nat :=
+        match st.selfLoop with
+        | some sl => if sl.mem b then some s else none
+        | none => none
+      match dst? with
+      | some d => rawTrans := rawTrans.set! (rowBase + c) d
+      | none =>
+        for (es, dst) in st.edges do
+          if es.mem b then
+            rawTrans := rawTrans.set! (rowBase + c) dst
+            break
+  -- Column-merge byte equivalence classes with identical transition columns across all states
+  let mut colToCls : Std.HashMap (Array Nat) Nat := {}
+  let mut mergedCols : Array (Array Nat) := #[]
+  let mut rawToMerged : Array Nat := Array.replicate rawK 0
+  for c in [0 : rawK] do
+    let mut col : Array Nat := Array.mkEmpty n
+    for s in [0 : n] do
+      col := col.push rawTrans[s * rawK + c]!
+    match colToCls.get? col with
+    | some mc => rawToMerged := rawToMerged.set! c mc
+    | none =>
+      let mc := mergedCols.size
+      colToCls := colToCls.insert col mc
+      mergedCols := mergedCols.push col
+      rawToMerged := rawToMerged.set! c mc
+  let numClasses := mergedCols.size
+  -- Build 256-byte `eqClass` table
+  let mut eqArr : Array UInt8 := Array.replicate 256 0
+  for c in [0 : rawK] do
+    let mc := UInt8.ofNat rawToMerged[c]!
+    let bs := rawClasses[c]!
+    for i in [0 : 256] do
+      if bs.mem (UInt8.ofNat i) then
+        eqArr := eqArr.set! i mc
+  let eqHex := bytesToHex (ByteArray.mk eqArr)
+  -- Determine max accept tag
+  let mut maxTag := 0
+  for st in dfa.states do
+    let t := acceptKindCode st.accept?
+    if t > maxTag then maxTag := t
+  let use16 := n >= 255 || maxTag >= 255
+  if !use16 then
+    let mut transArr : Array UInt8 := Array.mkEmpty (n * numClasses)
+    for s in [0 : n] do
+      for c in [0 : numClasses] do
+        let d := mergedCols[c]![s]!
+        transArr := transArr.push (if d < n then UInt8.ofNat d else 255)
+    let mut accArr : Array UInt8 := Array.mkEmpty n
+    for s in [0 : n] do
+      accArr := accArr.push (UInt8.ofNat (acceptKindCode dfa.states[s]!.accept?))
+    let transHex := bytesToHex (ByteArray.mk transArr)
+    let accHex := bytesToHex (ByteArray.mk accArr)
+    let tblCmd :=
+      s!"private def {tblName} : Lasp.Runtime.TableDFA :=\n" ++
+      s!"  Lasp.Runtime.mkTableDFA ({n} : USize) ({numClasses} : USize) \"{eqHex}\" \"{transHex}\" \"{accHex}\"\n"
+    let fnCmd :=
+      s!"@[inline] private def {dfaName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (tokStart : USize) : UInt64 :=\n" ++
+      s!"  Lasp.Runtime.runTableDFA {tblName} bs len hlen tokStart\n"
+    return (tblCmd, fnCmd)
+  else
+    let mut transArr : Array UInt8 := Array.mkEmpty (2 * n * numClasses)
+    for s in [0 : n] do
+      for c in [0 : numClasses] do
+        let d := mergedCols[c]![s]!
+        let v := if d < n then d else 65535
+        transArr := transArr.push (UInt8.ofNat (v &&& 0xFF))
+        transArr := transArr.push (UInt8.ofNat ((v >>> 8) &&& 0xFF))
+    let mut accArr : Array UInt8 := Array.mkEmpty (2 * n)
+    for s in [0 : n] do
+      let v := acceptKindCode dfa.states[s]!.accept?
+      accArr := accArr.push (UInt8.ofNat (v &&& 0xFF))
+      accArr := accArr.push (UInt8.ofNat ((v >>> 8) &&& 0xFF))
+    let transHex := bytesToHex (ByteArray.mk transArr)
+    let accHex := bytesToHex (ByteArray.mk accArr)
+    let tblCmd :=
+      s!"private def {tblName} : Lasp.Runtime.TableDFA16 :=\n" ++
+      s!"  Lasp.Runtime.mkTableDFA16 ({n} : USize) ({numClasses} : USize) \"{eqHex}\" \"{transHex}\" \"{accHex}\"\n"
+    let fnCmd :=
+      s!"@[inline] private def {dfaName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (tokStart : USize) : UInt64 :=\n" ++
+      s!"  Lasp.Runtime.runTableDFA16 {tblName} bs len hlen tokStart\n"
+    return (tblCmd, fnCmd)
+
+/-- Count how many Lean state functions `renderHoistedDirectDFA` would actually emit
+    (excluding inlined leaf states and collapsed single-use literal chains). -/
+private def directEmittedStateCount (dfa : CompiledDFA) : Nat := Id.run do
+  let n := dfa.states.size
+  if n == 0 then return 0
+  let mut inDeg := Array.replicate n 0
+  inDeg := inDeg.set! 0 1
+  for st in dfa.states do
+    for (_, dst) in st.edges do
+      if dst < n then
+        inDeg := inDeg.set! dst (inDeg[dst]! + 1)
+  let rec follow (cur : Nat) (maxLen : Nat) : Nat :=
+    match maxLen with
+    | 0 => cur
+    | k + 1 =>
+      let stC := dfa.states[cur]!
+      if cur > 0 && stC.accept?.isNone && stC.selfLoop.isNone && inDeg[cur]! == 1 then
+        match stC.edges with
+        | [(s, nxt)] =>
+          if nxt != cur then
+            match s.toList with
+            | [_] => follow nxt k
+            | _ => cur
+          else cur
+        | _ => cur
+      else cur
+  let mut reachable := Array.replicate n false
+  reachable := reachable.set! 0 true
+  let mut queue : Array Nat := #[0]
+  let mut head := 0
+  while head < queue.size do
+    let sid := queue[head]!
+    head := head + 1
+    let st := dfa.states[sid]!
+    for (_, dst) in st.edges do
+      let finalDst := follow dst 8
+      if finalDst < n && !reachable[finalDst]! then
+        reachable := reachable.set! finalDst true
+        queue := queue.push finalDst
+  let mut count := 0
+  for st in dfa.states do
+    if st.id == 0 || (!st.edges.isEmpty && reachable[st.id]!) then
+      count := count + 1
+  return count
+
+/-- Intern a minimized `CompiledDFA` into the deduplicated hoisted scanner table, returning its name.
+    Uses direct Lean code when the effective emitted state count is `≤ opts.maxDirectStates`,
+    and compact byte-table DFA (`Lasp.Runtime.runTableDFA`) when larger. -/
+private def internHoistedDFA (opts : CompileOptions) (dfa : CompiledDFA) : GenM String := do
   let st ← get
   match st.dfaCache.get? dfa with
   | some name => return name
@@ -1491,9 +1655,17 @@ private def internHoistedDFA (dfa : CompiledDFA) : GenM String := do
     let name := s!"dfa_{idx}"
     -- Reserve the slot first so nested calls (if any) see consistent numbering
     set ({ st with dfaCache := st.dfaCache.insert dfa name, dfaCmds := st.dfaCmds.push "" } : GenState)
-    let cmd ← renderHoistedDirectDFA name dfa
-    let st' ← get
-    set ({ st' with dfaCmds := st'.dfaCmds.set! idx cmd } : GenState)
+    if directEmittedStateCount dfa <= opts.maxDirectStates then
+      let cmd ← renderHoistedDirectDFA name dfa
+      let st' ← get
+      set ({ st' with dfaCmds := st'.dfaCmds.set! idx cmd } : GenState)
+    else
+      let tblName := s!"dfaTbl_{idx}"
+      let (tblCmd, fnCmd) := renderHoistedTableDFA name tblName dfa
+      let st' ← get
+      set ({ st' with
+        dfaTblCmds := st'.dfaTblCmds.push tblCmd
+        dfaCmds := st'.dfaCmds.set! idx fnCmd } : GenState)
     return name
 
 /-- Emit a single NT or Loop definition.
@@ -1502,6 +1674,7 @@ private def internHoistedDFA (dfa : CompiledDFA) : GenM String := do
     - Multi-hop DFAs call a deduplicated hoisted scanner `dfa_<id>` returning packed `UInt64`,
       keeping the grammar's NT/Loop SCC blocks tiny and fast to elaborate. -/
 private def renderUnitDef
+    (opts : CompileOptions)
     (prefixName : String)
     (extraParams : String)
     (retTyStr : String)
@@ -1563,7 +1736,7 @@ private def renderUnitDef
         s!"{ind1}else\n{eofFallback}"
     return s!"{baseIndent}partial def {prefixName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize){extraParams} : {retTyStr} :=\n{body}"
   else
-    let dfaName ← internHoistedDFA dfa
+    let dfaName ← internHoistedDFA opts dfa
     let finBody := finishFn "kind" "tokStart" "endPos" ind1
     let body :=
       posInit ++
@@ -1578,7 +1751,8 @@ private def renderUnitDef
     `compile_parser <fnName> (<lex>, <gram>)`, with hoisted deduplicated DFAs
     and Tarjan SCC-split NT/Loop definitions. -/
 def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
-    (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false) : Array String × Nat :=
+    (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false)
+    (opts : CompileOptions := {}) : Array String × Nat :=
   let (ntTys, loopAccTys, loopElemTys) := inferPlanTypes plan startTySrc
   let nsName := s!"LaspGen_{fnName}"
   let skipFB := firstBytes plan.skipRegex
@@ -1694,7 +1868,7 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
           let retTyStr :=
             if retUnit then "USize"
             else s!"Lasp.Runtime.ParseRes ({ntTys[nt.ntIdx]!.render})"
-          let ntSrc ← renderUnitDef s!"nt_{nt.ntIdx}" "" retTyStr nt.prods dfa
+          let ntSrc ← renderUnitDef opts s!"nt_{nt.ntIdx}" "" retTyStr nt.prods dfa
             (renderNTFinish plan ntTys skipFB nt retUnit canFactorSkip)
             (fun k s e ind pre => renderNTAction plan ntTys skipFB nt retUnit canFactorSkip k s e ind pre)
             canFactorSkip baseIndent
@@ -1714,7 +1888,7 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
           let accTyStr := loopAccTys[l.loopIdx]!.render
           let retTyStr := s!"Lasp.Runtime.ParseRes ({accTyStr})"
           let elemTy := loopElemTys[l.loopIdx]!
-          let loopSrc ← renderUnitDef s!"loop_{l.loopIdx}" s!" (acc : {accTyStr})" retTyStr l.prods dfa
+          let loopSrc ← renderUnitDef opts s!"loop_{l.loopIdx}" s!" (acc : {accTyStr})" retTyStr l.prods dfa
             (renderLoopFinish plan ntTys skipFB l elemTy canFactorSkip)
             (fun k s e ind pre => renderLoopAction plan ntTys skipFB l elemTy canFactorSkip k s e ind pre)
             canFactorSkip baseIndent
@@ -1793,6 +1967,8 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
     for (name, bset) in genSt.nibbleLuts do
       cmds := cmds.push s!"private def {name} : \{ b : ByteArray // b.size = 16 } := Lasp.Runtime.mkAsciiNibbleLut ({bset.w0} : UInt64) ({bset.w1} : UInt64)\n"
     cmds := cmds.push skipCmd
+    for tblCmd in genSt.dfaTblCmds do
+      cmds := cmds.push tblCmd
     for dfaCmd in genSt.dfaCmds do
       cmds := cmds.push dfaCmd
     for sccCmd in sccCmds do
@@ -1805,8 +1981,9 @@ def generateParserCommands (fnName : String) (lexTermSrc gramTermSrc : String)
 
 /-- Generate the complete Lean 4 command source for `compile_parser <fnName> (<lex>, <gram>)`. -/
 def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
-    (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false) : String × Nat :=
-  let (cmds, totalStates) := generateParserCommands fnName lexTermSrc gramTermSrc startTySrc plan prefixMode
+    (startTySrc : String) (plan : CompiledPlan) (prefixMode : Bool := false)
+    (opts : CompileOptions := {}) : String × Nat :=
+  let (cmds, totalStates) := generateParserCommands fnName lexTermSrc gramTermSrc startTySrc plan prefixMode opts
   (String.intercalate "\n" cmds.toList, totalStates)
 
 -- ---------------------------------------------------------------------------
@@ -1817,6 +1994,11 @@ section CommandElab
 open Lean Elab Command Term Meta PrettyPrinter
 
 initialize registerTraceClass `lasp.codegen
+
+register_option lasp.codegen.maxDirectStates : Nat := {
+  defValue := 16
+  descr := "Maximum DFA state count emitted as direct Lean code before switching to compact byte-table DFA"
+}
 
 private def ppFull (e : Expr) : MetaM String := do
   withOptions (fun opts =>
@@ -1850,7 +2032,9 @@ private def elabCompileParser (prefixMode : Bool) (name : Ident) (lexTerm gramTe
     | .ok plan =>
       return (plan, startTySrc, lexSrc, gramSrc)
   let fnName := name.getId.toString
-  let (cmds, dfaStates) := generateParserCommands fnName lexSrc gramSrc startTySrc plan prefixMode
+  let maxDirect := lasp.codegen.maxDirectStates.get (← getOptions)
+  let compileOpts : CompileOptions := { maxDirectStates := maxDirect }
+  let (cmds, dfaStates) := generateParserCommands fnName lexSrc gramSrc startTySrc plan prefixMode compileOpts
   trace[lasp.codegen] "Generated `{fnName}`: {plan.dgnfStats.ntCount} NTs, {plan.dgnfStats.loopCount} loops, {dfaStates} DFA states, {cmds.size} commands\n{String.intercalate "\n" cmds.toList}"
   for cmdSrc in cmds do
     let inputCtx := Parser.mkInputContext cmdSrc s!"<lasp:{fnName}>"

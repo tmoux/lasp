@@ -420,4 +420,363 @@ decreasing_by
     else k pos (Int.ofNat a0.toNat)
   else k pos (Int.ofNat a0.toNat)
 
+-- ---------------------------------------------------------------------------
+-- Compact Byte-Table DFA Runtime (for large DFAs > maxDirectStates)
+-- ---------------------------------------------------------------------------
+
+@[inline] private def hexNibble (b : UInt8) : UInt8 :=
+  if (48 : UInt8) <= b && b <= (57 : UInt8) then b - 48
+  else if (97 : UInt8) <= b && b <= (102 : UInt8) then b - 87
+  else if (65 : UInt8) <= b && b <= (70 : UInt8) then b - 55
+  else 0
+
+/-- Decode an even-length hex string into a `ByteArray` of exact length `expectedSize`. -/
+def decodeHexBytesExact (hex : String) (expectedSize : Nat) :
+    { b : ByteArray // b.size = expectedSize } :=
+  let raw := hex.toUTF8
+  let f : Fin expectedSize → UInt8 := fun i =>
+    let j := 2 * i.val
+    if h : j + 1 < raw.size then
+      let hi := hexNibble (raw[j]'(Nat.lt_of_succ_lt h))
+      let lo := hexNibble (raw[j + 1]'h)
+      (hi <<< 4) ||| lo
+    else 0
+  ⟨ByteArray.mk (Array.ofFn f), by rw [ByteArray.size]; exact Array.size_ofFn⟩
+
+private theorem usize_size_ge : 4294967296 ≤ USize.size := by
+  cases System.Platform.numBits_eq <;> simp_all [USize.size]
+
+private theorem usize_one_toNat : (1 : USize).toNat = 1 := by
+  have h1 : 1 < USize.size := Nat.lt_of_lt_of_le (by decide) usize_size_ge
+  exact USize.toNat_ofNat_of_lt h1
+
+private theorem usize_toNat_add_one_of_lt {a : USize} (h : a.toNat + 1 < USize.size) :
+    (a + 1).toNat = a.toNat + 1 := by
+  rw [USize.toNat_add, usize_one_toNat]
+  exact Nat.mod_eq_of_lt h
+
+private theorem uint8_toUSize_toNat (b : UInt8) : b.toUSize.toNat = b.toNat :=
+  UInt8.toNat_toUSize b
+
+private theorem usize_le_of_not_gt {a b : USize} (h : ¬ (a > b)) : a.toNat ≤ b.toNat :=
+  USize.le_iff_toNat_le.mp (USize.not_lt.mp h)
+
+/-- Compact L1-resident 8-bit byte-table DFA (`numStates < 255`, `maxTag < 255`, dead = `255`). -/
+structure TableDFA where
+  numStates   : USize
+  numClasses  : USize
+  eqClass     : ByteArray
+  trans       : ByteArray
+  accept      : ByteArray
+  hStatesPos  : 0 < numStates.toNat
+  hClassesPos : 0 < numClasses.toNat
+  hNoOverflow : numStates.toNat * numClasses.toNat < USize.size
+  hEq         : eqClass.size = 256
+  hEqRange    : ∀ i (hi : i < eqClass.size), (eqClass[i]'hi).toNat < numClasses.toNat
+  hTrans      : trans.size = numStates.toNat * numClasses.toNat
+  hAccept     : accept.size = numStates.toNat
+
+/-- Decode a hex-encoded equivalence-class table of exact length `n` with every entry `< nc`. -/
+private def decodeEqClassAux (n : Nat) (eqHex : String) (nc : Nat) (hncPos : 0 < nc) :
+    { b : ByteArray // b.size = n ∧ ∀ i (hi : i < b.size), (b[i]'hi).toNat < nc } :=
+  let rawEq := eqHex.toUTF8
+  let eqFn : Fin n → UInt8 := fun i =>
+    let j := 2 * i.val
+    let v : Nat :=
+      if h : j + 1 < rawEq.size then
+        let hi := hexNibble (rawEq[j]'(Nat.lt_of_succ_lt h))
+        let lo := hexNibble (rawEq[j + 1]'h)
+        ((hi <<< 4) ||| lo).toNat
+      else 0
+    UInt8.ofNat (v % nc)
+  let eqBs : ByteArray := ByteArray.mk (Array.ofFn eqFn)
+  have hEqSz : eqBs.size = n := by rw [ByteArray.size]; exact Array.size_ofFn
+  have hEqRange : ∀ i (hi : i < eqBs.size), (eqBs[i]'hi).toNat < nc := by
+    intro i hi
+    have hin : i < n := hEqSz ▸ hi
+    have hGet : eqBs[i]'hi = eqFn ⟨i, hin⟩ :=
+      Array.getElem_ofFn (f := eqFn) (i := i) (h := by rw [Array.size_ofFn]; exact hin)
+    rw [hGet]
+    dsimp only [eqFn]
+    rw [UInt8.toNat_ofNat']
+    exact Nat.lt_of_le_of_lt (Nat.mod_le _ 256) (Nat.mod_lt _ hncPos)
+  ⟨eqBs, hEqSz, hEqRange⟩
+
+/-- Construct a `TableDFA` from hex-encoded byte tables (O(1) compile-time kernel cost). -/
+def mkTableDFA (numStates numClasses : USize)
+    (eqHex transHex accHex : String) : TableDFA :=
+  let ns : USize := if numStates == 0 || numStates > 254 then 1 else numStates
+  let nc : USize := if numClasses == 0 || numClasses > 256 then 1 else numClasses
+  have hnsPos : 0 < ns.toNat := by
+    dsimp [ns]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hne : numStates.toNat ≠ 0 := fun hz => h.1 (USize.toNat_inj.mp hz)
+      omega
+  have hncPos : 0 < nc.toNat := by
+    dsimp [nc]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hne : numClasses.toNat ≠ 0 := fun hz => h.1 (USize.toNat_inj.mp hz)
+      omega
+  have hnsLe : ns.toNat ≤ 254 := by
+    dsimp [ns]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hle := usize_le_of_not_gt h.2
+      have h254 : (254 : USize).toNat = 254 :=
+        USize.toNat_ofNat_of_lt (Nat.lt_of_lt_of_le (by decide) usize_size_ge)
+      omega
+  have hncLe : nc.toNat ≤ 256 := by
+    dsimp [nc]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hle := usize_le_of_not_gt h.2
+      have h256 : (256 : USize).toNat = 256 :=
+        USize.toNat_ofNat_of_lt (Nat.lt_of_lt_of_le (by decide) usize_size_ge)
+      omega
+  have hNoOv : ns.toNat * nc.toNat < USize.size := by
+    have hSz := usize_size_ge
+    have hProd : ns.toNat * nc.toNat ≤ 254 * 256 := Nat.mul_le_mul hnsLe hncLe
+    omega
+  let eqSub := decodeEqClassAux 256 eqHex nc.toNat hncPos
+  let transSub := decodeHexBytesExact transHex (ns.toNat * nc.toNat)
+  let accSub := decodeHexBytesExact accHex ns.toNat
+  { numStates := ns
+    numClasses := nc
+    eqClass := eqSub.val
+    trans := transSub.val
+    accept := accSub.val
+    hStatesPos := hnsPos
+    hClassesPos := hncPos
+    hNoOverflow := hNoOv
+    hEq := eqSub.property.1
+    hEqRange := eqSub.property.2
+    hTrans := transSub.property
+    hAccept := accSub.property }
+
+/-- Tight zero-allocation longest-match table DFA loop (8-bit states & tags).
+    Returns packed `UInt64`: `(bestTag <<< 48) ||| bestPos`.
+    Accept codes: `0` = none, `1` = skip, `2` = reject, `3 + i` = prod `i`.
+    Any later non-zero accept/reject strictly overwrites earlier ones, so longest-match
+    and reject-beats-shorter-accept semantics are exact. -/
+@[inline] def runTableDFA (tbl : TableDFA) (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (startPos : USize) : UInt64 :=
+  go startPos 0 tbl.hStatesPos 0 startPos
+where
+  go (pos : USize) (state : USize) (hState : state.toNat < tbl.numStates.toNat)
+      (bestTag : UInt8) (bestPos : USize) : UInt64 :=
+    if h : pos < len then
+      let b := getByte bs len hlen pos h
+      have hb : b.toUSize.toNat < tbl.eqClass.size := by
+        rw [tbl.hEq, uint8_toUSize_toNat]
+        exact b.toNat_lt
+      let cls := tbl.eqClass.uget b.toUSize hb
+      have hCls : cls.toNat < tbl.numClasses.toNat := tbl.hEqRange b.toUSize.toNat hb
+      let idx := state * tbl.numClasses + cls.toUSize
+      have hIdx : idx.toNat < tbl.trans.size := by
+        rw [tbl.hTrans]
+        have hMulLe : state.toNat * tbl.numClasses.toNat + tbl.numClasses.toNat ≤
+            tbl.numStates.toNat * tbl.numClasses.toNat := by
+          have : (state.toNat + 1) * tbl.numClasses.toNat ≤ tbl.numStates.toNat * tbl.numClasses.toNat :=
+            Nat.mul_le_mul_right _ hState
+          simpa [Nat.succ_mul] using this
+        have hSumLt : state.toNat * tbl.numClasses.toNat + cls.toNat <
+            tbl.numStates.toNat * tbl.numClasses.toNat := by omega
+        have hNoOv := tbl.hNoOverflow
+        have hMulNoOv : state.toNat * tbl.numClasses.toNat < USize.size := by omega
+        have hSumNoOv : state.toNat * tbl.numClasses.toNat + cls.toNat < USize.size := by omega
+        have hIdxEq : idx.toNat = state.toNat * tbl.numClasses.toNat + cls.toNat := by
+          simp only [idx, USize.toNat_add, USize.toNat_mul, uint8_toUSize_toNat]
+          rw [Nat.mod_eq_of_lt hMulNoOv, Nat.mod_eq_of_lt hSumNoOv]
+        omega
+      let nextState := tbl.trans.uget idx hIdx
+      let ns := nextState.toUSize
+      if hLive : ns < tbl.numStates then
+        have hns : ns.toNat < tbl.numStates.toNat := USize.lt_iff_toNat_lt.mp hLive
+        have hAcc : ns.toNat < tbl.accept.size := tbl.hAccept ▸ hns
+        let tag := tbl.accept.uget ns hAcc
+        let nextPos := pos + 1
+        if tag != 0 then
+          go nextPos ns hns tag nextPos
+        else
+          go nextPos ns hns bestTag bestPos
+      else
+        (bestTag.toUInt64 <<< 48) ||| bestPos.toUInt64
+    else
+      (bestTag.toUInt64 <<< 48) ||| bestPos.toUInt64
+  termination_by len.toNat - pos.toNat
+  decreasing_by
+    · have h1 := USize.lt_iff_toNat_lt.mp h
+      have h2 := usize_toNat_add_one h
+      omega
+    · have h1 := USize.lt_iff_toNat_lt.mp h
+      have h2 := usize_toNat_add_one h
+      omega
+
+/-- Compact 16-bit byte-table DFA fallback for huge DFAs (`numStates ≥ 255` or `maxTag ≥ 255`,
+    up to 65534 states; dead sentinel = `65535`). Stores little-endian 16-bit entries in flat `ByteArray`. -/
+structure TableDFA16 where
+  numStates   : USize
+  numClasses  : USize
+  eqClass     : ByteArray
+  trans       : ByteArray
+  accept      : ByteArray
+  hStatesPos  : 0 < numStates.toNat
+  hClassesPos : 0 < numClasses.toNat
+  hNoOverflow : 2 * (numStates.toNat * numClasses.toNat) < USize.size
+  hEq         : eqClass.size = 256
+  hEqRange    : ∀ i (hi : i < eqClass.size), (eqClass[i]'hi).toNat < numClasses.toNat
+  hTrans      : trans.size = 2 * (numStates.toNat * numClasses.toNat)
+  hAccept     : accept.size = 2 * numStates.toNat
+
+/-- Construct a `TableDFA16` from hex-encoded little-endian byte tables. -/
+def mkTableDFA16 (numStates numClasses : USize)
+    (eqHex transHex accHex : String) : TableDFA16 :=
+  let ns : USize := if numStates == 0 || numStates > 65534 then 1 else numStates
+  let nc : USize := if numClasses == 0 || numClasses > 256 then 1 else numClasses
+  have hnsPos : 0 < ns.toNat := by
+    dsimp [ns]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hne : numStates.toNat ≠ 0 := fun hz => h.1 (USize.toNat_inj.mp hz)
+      omega
+  have hncPos : 0 < nc.toNat := by
+    dsimp [nc]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hne : numClasses.toNat ≠ 0 := fun hz => h.1 (USize.toNat_inj.mp hz)
+      omega
+  have hnsLe : ns.toNat ≤ 65534 := by
+    dsimp [ns]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hle := usize_le_of_not_gt h.2
+      have hMax : (65534 : USize).toNat = 65534 :=
+        USize.toNat_ofNat_of_lt (Nat.lt_of_lt_of_le (by decide) usize_size_ge)
+      omega
+  have hncLe : nc.toNat ≤ 256 := by
+    dsimp [nc]
+    split
+    · rw [usize_one_toNat]; decide
+    · rename_i h
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at h
+      have hle := usize_le_of_not_gt h.2
+      have h256 : (256 : USize).toNat = 256 :=
+        USize.toNat_ofNat_of_lt (Nat.lt_of_lt_of_le (by decide) usize_size_ge)
+      omega
+  have hNoOv : 2 * (ns.toNat * nc.toNat) < USize.size := by
+    have hSz := usize_size_ge
+    have hProd : ns.toNat * nc.toNat ≤ 65534 * 256 := Nat.mul_le_mul hnsLe hncLe
+    omega
+  let eqSub := decodeEqClassAux 256 eqHex nc.toNat hncPos
+  let transSub := decodeHexBytesExact transHex (2 * (ns.toNat * nc.toNat))
+  let accSub := decodeHexBytesExact accHex (2 * ns.toNat)
+  { numStates := ns
+    numClasses := nc
+    eqClass := eqSub.val
+    trans := transSub.val
+    accept := accSub.val
+    hStatesPos := hnsPos
+    hClassesPos := hncPos
+    hNoOverflow := hNoOv
+    hEq := eqSub.property.1
+    hEqRange := eqSub.property.2
+    hTrans := transSub.property
+    hAccept := accSub.property }
+
+/-- Tight zero-allocation longest-match table DFA loop (16-bit states & tags).
+    Returns packed `UInt64`: `(bestTag <<< 48) ||| bestPos`. -/
+@[inline] def runTableDFA16 (tbl : TableDFA16) (bs : ByteArray) (len : USize) (hlen : len = bs.usize)
+    (startPos : USize) : UInt64 :=
+  go startPos 0 tbl.hStatesPos 0 startPos
+where
+  go (pos : USize) (state : USize) (hState : state.toNat < tbl.numStates.toNat)
+      (bestTag : UInt64) (bestPos : USize) : UInt64 :=
+    if h : pos < len then
+      let b := getByte bs len hlen pos h
+      have hb : b.toUSize.toNat < tbl.eqClass.size := by
+        rw [tbl.hEq, uint8_toUSize_toNat]
+        exact b.toNat_lt
+      let cls := tbl.eqClass.uget b.toUSize hb
+      have hCls : cls.toNat < tbl.numClasses.toNat := tbl.hEqRange b.toUSize.toNat hb
+      let cell := state * tbl.numClasses + cls.toUSize
+      let off := cell + cell
+      have hCellLt : state.toNat * tbl.numClasses.toNat + cls.toNat <
+          tbl.numStates.toNat * tbl.numClasses.toNat := by
+        have hMulLe : state.toNat * tbl.numClasses.toNat + tbl.numClasses.toNat ≤
+            tbl.numStates.toNat * tbl.numClasses.toNat := by
+          have : (state.toNat + 1) * tbl.numClasses.toNat ≤ tbl.numStates.toNat * tbl.numClasses.toNat :=
+            Nat.mul_le_mul_right _ hState
+          simpa [Nat.succ_mul] using this
+        omega
+      have hNoOv := tbl.hNoOverflow
+      have hCellEq : cell.toNat = state.toNat * tbl.numClasses.toNat + cls.toNat := by
+        have hMulNoOv : state.toNat * tbl.numClasses.toNat < USize.size := by omega
+        have hSumNoOv : state.toNat * tbl.numClasses.toNat + cls.toNat < USize.size := by omega
+        simp only [cell, USize.toNat_add, USize.toNat_mul, uint8_toUSize_toNat]
+        rw [Nat.mod_eq_of_lt hMulNoOv, Nat.mod_eq_of_lt hSumNoOv]
+      have hOffEq : off.toNat = 2 * cell.toNat := by
+        have h2c : cell.toNat + cell.toNat < USize.size := by omega
+        simp only [off, USize.toNat_add]
+        rw [Nat.mod_eq_of_lt h2c]
+        omega
+      have hOff0 : off.toNat < tbl.trans.size := by rw [tbl.hTrans]; omega
+      have hOff1 : (off + 1).toNat < tbl.trans.size := by
+        rw [tbl.hTrans, usize_toNat_add_one_of_lt (by omega)]
+        omega
+      let lo := tbl.trans.uget off hOff0
+      let hi := tbl.trans.uget (off + 1) hOff1
+      let ns : USize := lo.toUSize ||| (hi.toUSize <<< 8)
+      if hLive : ns < tbl.numStates then
+        have hns : ns.toNat < tbl.numStates.toNat := USize.lt_iff_toNat_lt.mp hLive
+        have hNsNoOv : 2 * tbl.numStates.toNat < USize.size := by
+          have h1 : tbl.numStates.toNat * 1 ≤ tbl.numStates.toNat * tbl.numClasses.toNat :=
+            Nat.mul_le_mul_left _ tbl.hClassesPos
+          omega
+        let aOff := ns + ns
+        have hAOffEq : aOff.toNat = 2 * ns.toNat := by
+          have h2n : ns.toNat + ns.toNat < USize.size := by omega
+          simp only [aOff, USize.toNat_add]
+          rw [Nat.mod_eq_of_lt h2n]
+          omega
+        have hA0 : aOff.toNat < tbl.accept.size := by rw [tbl.hAccept]; omega
+        have hA1 : (aOff + 1).toNat < tbl.accept.size := by
+          rw [tbl.hAccept, usize_toNat_add_one_of_lt (by omega)]
+          omega
+        let aLo := tbl.accept.uget aOff hA0
+        let aHi := tbl.accept.uget (aOff + 1) hA1
+        let tag : UInt64 := aLo.toUInt64 ||| (aHi.toUInt64 <<< 8)
+        let nextPos := pos + 1
+        if tag != 0 then
+          go nextPos ns hns tag nextPos
+        else
+          go nextPos ns hns bestTag bestPos
+      else
+        (bestTag <<< 48) ||| bestPos.toUInt64
+    else
+      (bestTag <<< 48) ||| bestPos.toUInt64
+  termination_by len.toNat - pos.toNat
+  decreasing_by
+    · have h1 := USize.lt_iff_toNat_lt.mp h
+      have h2 := usize_toNat_add_one h
+      omega
+    · have h1 := USize.lt_iff_toNat_lt.mp h
+      have h2 := usize_toNat_add_one h
+      omega
+
 end Lasp.Runtime
