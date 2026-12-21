@@ -14,8 +14,8 @@ High-precision local benchmark harness for `lasp` comparing:
 - `Std.Internal.Parsec.ByteArray` (Lean 4 standard library parser combinators)
 
 Supports:
-- `--verify`: verify 100% agreement on all 10 full corpora
-- `--stats`: print DGNF / Fusion / DFA compile-time stats for all 10 grammars
+- `--verify`: verify 100% agreement on all 11 full corpora
+- `--stats`: print DGNF / Fusion / DFA compile-time stats for all 11 grammars
 - default: run warm + multi-sample median latency & throughput benchmarks
 -/
 
@@ -105,9 +105,10 @@ private def printStats : IO Unit := do
   showOne "csv"   csvLexer   csvGrammar
   showOne "arith" arithLexer arithGrammar
   showOne "pgn"   pgnLexer   pgnGrammar
-  showOne "http"  httpLexer  httpGrammar
-  showOne "toml"  tomlLexer  tomlGrammar
-  showOne "prom"  promLexer  promGrammar
+  showOne "http"    httpLexer    httpGrammar
+  showOne "toml"    tomlLexer    tomlGrammar
+  showOne "prom"    promLexer    promGrammar
+  showOne "biscuit" biscuitLexer biscuitGrammar
 
 private def runOneBench {α : Type} [BEq α] [Repr α]
     (sink : IO.Ref UInt64)
@@ -504,8 +505,9 @@ def main (args : List String) : IO Unit := do
     let r8 ← runOneBench sink "sexp"  c.sexp  parseSexp  ParsecBaseline.runSexp
     let r9 ← runOneBench sink "dyck"  c.dyck  parseDyck  ParsecBaseline.runDyck
     let r10 ← runOneBench sink "arith" c.arith parseArith ParsecBaseline.runArith
-    let prod := r1 * r2 * r3 * r4 * r5 * r6 * r7 * r8 * r9 * r10
-    let geomean := Float.pow prod 0.1
+    let r11 ← runOneBench sink "biscuit" c.biscuit parseBiscuit ParsecBaseline.runBiscuit
+    let prod := r1 * r2 * r3 * r4 * r5 * r6 * r7 * r8 * r9 * r10 * r11
+    let geomean := Float.pow prod (1.0 / 11.0)
     let check ← sink.get
     IO.println "----------+--------+----------------------------+----------------------------+--------"
     IO.println s!"Geometric mean speedup (lasp-fused vs Std.Internal.Parsec.ByteArray): {formatFixed2 geomean}x (runs={check})"

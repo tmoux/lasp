@@ -97,6 +97,27 @@ def genProm (nMetrics : Nat) : ByteArray := Id.run do
     parts := parts.push fam
   return (String.join parts.toList).toUTF8
 
+/-- Deterministically generate a realistic Eclipse Biscuit v3.3 Datalog policy corpus
+    with `nBlocks` policy sections (line/block comments, `/` division, RFC 3339 dates,
+    `hex:` bytes, collections, 8-level expressions, facts, rules, checks, policies). -/
+def genBiscuit (nBlocks : Nat) : ByteArray := Id.run do
+  let mut parts : Array String := Array.mkEmpty (nBlocks + 1)
+  parts := parts.push "trusting authority, ed25519/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;\n"
+  for i in [0 : nBlocks] do
+    let block :=
+      s!"// Biscuit policy section {i}\n" ++
+      s!"/* multi-line * comment for block {i} / ratio check */\n" ++
+      s!"user(\"alice_{i}\", {i * 17 + 3}, 2025-06-15T12:30:00Z, hex:deadbeef0102, true, null);\n" ++
+      s!"resource(\"file_{i}\", \"/api/v1/org_{i % 10}/doc_{i}.txt\", [1, 2, {i % 97}], \{10, 20, 30}, \{\"env\": \"prod\", \"tier\": {i % 5}});\n" ++
+      s!"right($u, $res, \"read\") <- user($u, $id, $ts, $raw, $ok, $n), resource($res, $path, $arr, $set, $cfg), $id > 0 && $id / 2 + 1 <= 100000 || !($ok == false), $path.starts_with(\"/api/v1/\"), ($id * 3 - 1) / 2 >= 0, $ts < 2030-01-01T00:00:00Z trusting authority, previous;\n" ++
+      s!"check if user($u, $id, $ts, $raw, $ok, $n), $id !== -1, ($id & 255 | 1 ^ 3) >= 0 or resource($res, $path, $arr, $set, $cfg), $path.length() > 4;\n" ++
+      s!"check all right($u, $res, \"read\"), $u === \"alice_{i}\";\n" ++
+      s!"reject if user($u, $id, $ts, $raw, $ok, $n), $id === 999999;\n" ++
+      s!"allow if right($u, $res, \"read\"), $res.starts_with(\"file_\");\n" ++
+      s!"deny if user($u, $id, $ts, $raw, $ok, $n), $id < 0;\n"
+    parts := parts.push block
+  return (String.join parts.toList).toUTF8
+
 /-- Strip trailing non-parenthesis bytes from `dyck.30000` (matching `hasp`). -/
 def stripDyck (bs : ByteArray) : ByteArray := Id.run do
   let mut endIdx := 0
@@ -106,16 +127,17 @@ def stripDyck (bs : ByteArray) : ByteArray := Id.run do
   return bs.extract 0 endIdx
 
 structure BenchCorpora where
-  dyck  : ByteArray
-  sexp  : ByteArray
-  json  : ByteArray
-  ppm   : ByteArray
-  csv   : ByteArray
-  arith : ByteArray
-  pgn   : ByteArray
-  http  : ByteArray
-  toml  : ByteArray
-  prom  : ByteArray
+  dyck    : ByteArray
+  sexp    : ByteArray
+  json    : ByteArray
+  ppm     : ByteArray
+  csv     : ByteArray
+  arith   : ByteArray
+  pgn     : ByteArray
+  http    : ByteArray
+  toml    : ByteArray
+  prom    : ByteArray
+  biscuit : ByteArray
 
 def loadCorpora (dataDir : System.FilePath := "bench/data") : IO BenchCorpora := do
   let dyckRaw ← IO.FS.readBinFile (dataDir / "dyck.30000")
@@ -125,16 +147,17 @@ def loadCorpora (dataDir : System.FilePath := "bench/data") : IO BenchCorpora :=
   let arith   ← IO.FS.readBinFile (dataDir / "intexp.262144")
   let pgn     ← IO.FS.readBinFile (dataDir / "1610-1899_250k.pgn")
   return {
-    dyck  := stripDyck dyckRaw
-    sexp  := sexp
-    json  := json
-    ppm   := ppm
-    csv   := genCsv 4000 10
-    arith := arith
-    pgn   := pgn
-    http  := genHttp 1000
-    toml  := genToml 1000
-    prom  := genProm 500
+    dyck    := stripDyck dyckRaw
+    sexp    := sexp
+    json    := json
+    ppm     := ppm
+    csv     := genCsv 4000 10
+    arith   := arith
+    pgn     := pgn
+    http    := genHttp 1000
+    toml    := genToml 1000
+    prom    := genProm 500
+    biscuit := genBiscuit 200
   }
 
 end LaspBench

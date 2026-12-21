@@ -3,7 +3,7 @@ import Lasp
 /-!
 # LaspBenchLib.Grammars
 
-All 10 benchmark lexers and grammars written declaratively using `lasp`
+All 11 benchmark lexers and grammars written declaratively using `lasp`
 HOAS combinators (`EnumGrammar` for unit-payload tokens, `StagedGrammar` for
 typed-payload tokens). Matches the exact corpora and semantics of `hasp`/`flap`.
 -/
@@ -469,5 +469,269 @@ def promGrammar : EnumGrammar PromTok Int :=
     (act% (fun (n : Int) => n + 1) <$$> (enumTok PromTok.ident *>> optLabels))
       <<* (enumTok PromTok.num *>> option (enumTok PromTok.num))
   manyFoldL (act% (fun (p : Int × Int) => p.1 + p.2)) (const% (0 : Int)) promSample
+
+-- ---------------------------------------------------------------------------
+-- 11. Eclipse Biscuit v3.3 Datalog (46 tokens, // & /* */ comments vs /, Pratt exprs)
+-- ---------------------------------------------------------------------------
+
+inductive BiscuitTok where
+  -- Keywords (10)
+  | kwTrusting | kwScope | kwCheck | kwIf | kwAll | kwReject | kwPolicy | kwOr | kwBool | kwNull
+  -- Punctuation (11)
+  | lparen | rparen | lbrack | rbrack | lbrace | rbrace
+  | comma | colon | semi | dot | larrow
+  -- Operators (18)
+  | oror | andand | eq | ne | heq | hne | le | ge | lt | gt
+  | caret | pipe | amp | plus | minus | mul | div | bang
+  -- Literals & Identifiers (7)
+  | str | date | nat | hexBytes | pubKey | var | ident
+  deriving DecidableEq, Repr
+
+instance : TokenName BiscuitTok where
+  tokenName
+    | .kwTrusting => "'trusting'" | .kwScope => "scope-kw" | .kwCheck => "'check'"
+    | .kwIf => "'if'" | .kwAll => "'all'" | .kwReject => "'reject'"
+    | .kwPolicy => "policy-kw" | .kwOr => "'or'" | .kwBool => "bool" | .kwNull => "'null'"
+    | .lparen => "'('" | .rparen => "')'" | .lbrack => "'['" | .rbrack => "']'"
+    | .lbrace => "'{'" | .rbrace => "'}'" | .comma => "','" | .colon => "':'"
+    | .semi => "';'" | .dot => "'.'" | .larrow => "'<-'"
+    | .oror => "'||'" | .andand => "'&&'" | .eq => "'==='" | .ne => "'!=='"
+    | .heq => "'=='" | .hne => "'!='" | .le => "'<='" | .ge => "'>='"
+    | .lt => "'<'" | .gt => "'>'" | .caret => "'^'" | .pipe => "'|'"
+    | .amp => "'&'" | .plus => "'+'" | .minus => "'-'" | .mul => "'*'"
+    | .div => "'/'" | .bang => "'!'"
+    | .str => "string" | .date => "date" | .nat => "nat"
+    | .hexBytes => "hex-bytes" | .pubKey => "pubkey" | .var => "var" | .ident => "ident"
+
+def BiscuitPayload : BiscuitTok → Type
+  | .nat      => Int
+  | .str      => String
+  | .date     => String
+  | .hexBytes => String
+  | .pubKey   => String
+  | .var      => String
+  | .ident    => String
+  | _         => Unit
+
+structure BiscuitCounts where
+  facts    : Nat := 0
+  rules    : Nat := 0
+  checks   : Nat := 0
+  policies : Nat := 0
+  nodes    : Nat := 0
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+@[inline] def biscuitSpanStr (s : Lasp.Runtime.ByteSpan) : String :=
+  s.toStringUnchecked
+
+@[inline] def biscuitAddCounts (p : BiscuitCounts × BiscuitCounts) : BiscuitCounts :=
+  { facts    := p.1.facts + p.2.facts
+    rules    := p.1.rules + p.2.rules
+    checks   := p.1.checks + p.2.checks
+    policies := p.1.policies + p.2.policies
+    nodes    := p.1.nodes + p.2.nodes }
+
+@[inline] def biscuitAddNat (p : Nat × Nat) : Nat := p.1 + p.2
+@[inline] def biscuitStrLen (s : String) : Nat := s.length
+@[inline] def biscuitIntTag (i : Int) : Nat := if i >= 0 then 1 else 2
+@[inline] def biscuitMkFactOrRule (p : Nat × (Bool × Nat)) : BiscuitCounts :=
+  if p.2.1 then { rules := 1, nodes := p.1 + p.2.2 }
+  else { facts := 1, nodes := p.1 }
+@[inline] def biscuitMkRuleTail (n : Nat) : Bool × Nat := (true, n)
+@[inline] def biscuitMkCheck (n : Nat) : BiscuitCounts := { checks := 1, nodes := n }
+@[inline] def biscuitMkPolicy (n : Nat) : BiscuitCounts := { policies := 1, nodes := n }
+@[inline] def biscuitBinOp (a b : Nat) : Nat := a + b + 1
+@[inline] def biscuitNotOp (x : Nat) : Nat := x + 1
+@[inline] def biscuitMethodOp (p : Nat × Nat) (x : Nat) : Nat := x + p.1 + p.2 + 1
+@[inline] def biscuitIndexOp (i : Nat) (x : Nat) : Nat := x + i + 1
+
+def biscuitLexer : StagedLexer ByteArray BiscuitTok BiscuitPayload :=
+  let lineComment := Regex.string "//" ++ᵣ Regex.mkStar (Regex.noneOf "\n")
+  let blockComment :=
+    Regex.string "/*"
+      ++ᵣ Regex.mkStar (Regex.noneOf "*" |ᵣ (Regex.plus (Regex.char '*') ++ᵣ Regex.noneOf "*/"))
+      ++ᵣ Regex.plus (Regex.char '*') ++ᵣ Regex.char '/'
+  let strChar :=
+    Regex.mkBytes ((ByteSet.range 0x00 0x7F).diff (ByteSet.ofString "\"\\"))
+      |ᵣ Regex.utf8NonAscii
+      |ᵣ (Regex.byte 92 ++ᵣ Regex.oneOf "\"\\nrt0")
+  let strLit := Regex.byte 34 ++ᵣ Regex.mkStar strChar ++ᵣ Regex.byte 34
+  let d2 := Regex.digit ++ᵣ Regex.digit
+  let dateLit :=
+    Regex.plus Regex.digit ++ᵣ Regex.char '-' ++ᵣ d2 ++ᵣ Regex.char '-' ++ᵣ d2 ++ᵣ Regex.oneOf "Tt"
+      ++ᵣ d2 ++ᵣ Regex.char ':' ++ᵣ d2 ++ᵣ Regex.char ':' ++ᵣ d2
+      ++ᵣ Regex.opt (Regex.char '.' ++ᵣ Regex.plus Regex.digit)
+      ++ᵣ (Regex.oneOf "Zz" |ᵣ (Regex.oneOf "+-" ++ᵣ d2 ++ᵣ Regex.char ':' ++ᵣ d2))
+  let identStart := Regex.alpha |ᵣ Regex.utf8NonAscii
+  let identCont := Regex.alphaNum |ᵣ Regex.oneOf "_:" |ᵣ Regex.utf8NonAscii
+  let identR := identStart ++ᵣ Regex.mkStar identCont
+  let varR := Regex.char '$' ++ᵣ Regex.plus identCont
+  let hexR := Regex.string "hex:" ++ᵣ Regex.mkStar Regex.alphaNum
+  let pkR :=
+    (Regex.string "ed25519/" |ᵣ Regex.string "secp256r1/" |ᵣ Regex.string "secp384r1/")
+      ++ᵣ Regex.plus Regex.hexDigit
+  [ Regex.plus Regex.space ==> skip
+  , lineComment  ==> skip
+  , blockComment ==> skip
+  , Regex.string "trusting"  ==> emit (Payload := BiscuitPayload) .kwTrusting
+  , (Regex.string "authority" |ᵣ Regex.string "previous") ==> emit (Payload := BiscuitPayload) .kwScope
+  , Regex.string "check"     ==> emit (Payload := BiscuitPayload) .kwCheck
+  , Regex.string "if"        ==> emit (Payload := BiscuitPayload) .kwIf
+  , Regex.string "all"       ==> emit (Payload := BiscuitPayload) .kwAll
+  , Regex.string "reject"    ==> emit (Payload := BiscuitPayload) .kwReject
+  , (Regex.string "allow" |ᵣ Regex.string "deny") ==> emit (Payload := BiscuitPayload) .kwPolicy
+  , Regex.string "or"        ==> emit (Payload := BiscuitPayload) .kwOr
+  , (Regex.string "true" |ᵣ Regex.string "false") ==> emit (Payload := BiscuitPayload) .kwBool
+  , Regex.string "null"      ==> emit (Payload := BiscuitPayload) .kwNull
+  , Regex.char '('     ==> emit (Payload := BiscuitPayload) .lparen
+  , Regex.char ')'     ==> emit (Payload := BiscuitPayload) .rparen
+  , Regex.char '['     ==> emit (Payload := BiscuitPayload) .lbrack
+  , Regex.char ']'     ==> emit (Payload := BiscuitPayload) .rbrack
+  , Regex.char '{'     ==> emit (Payload := BiscuitPayload) .lbrace
+  , Regex.char '}'     ==> emit (Payload := BiscuitPayload) .rbrace
+  , Regex.char ','     ==> emit (Payload := BiscuitPayload) .comma
+  , Regex.char ':'     ==> emit (Payload := BiscuitPayload) .colon
+  , Regex.char ';'     ==> emit (Payload := BiscuitPayload) .semi
+  , Regex.char '.'     ==> emit (Payload := BiscuitPayload) .dot
+  , Regex.string "<-"  ==> emit (Payload := BiscuitPayload) .larrow
+  , Regex.string "===" ==> emit (Payload := BiscuitPayload) .eq
+  , Regex.string "!==" ==> emit (Payload := BiscuitPayload) .ne
+  , Regex.string "=="  ==> emit (Payload := BiscuitPayload) .heq
+  , Regex.string "!="  ==> emit (Payload := BiscuitPayload) .hne
+  , Regex.string "<="  ==> emit (Payload := BiscuitPayload) .le
+  , Regex.string ">="  ==> emit (Payload := BiscuitPayload) .ge
+  , Regex.char '<'     ==> emit (Payload := BiscuitPayload) .lt
+  , Regex.char '>'     ==> emit (Payload := BiscuitPayload) .gt
+  , Regex.string "||"  ==> emit (Payload := BiscuitPayload) .oror
+  , Regex.string "&&"  ==> emit (Payload := BiscuitPayload) .andand
+  , Regex.char '!'     ==> emit (Payload := BiscuitPayload) .bang
+  , Regex.char '^'     ==> emit (Payload := BiscuitPayload) .caret
+  , Regex.char '|'     ==> emit (Payload := BiscuitPayload) .pipe
+  , Regex.char '&'     ==> emit (Payload := BiscuitPayload) .amp
+  , Regex.char '+'     ==> emit (Payload := BiscuitPayload) .plus
+  , Regex.char '-'     ==> emit (Payload := BiscuitPayload) .minus
+  , Regex.char '*'     ==> emit (Payload := BiscuitPayload) .mul
+  , Regex.char '/'     ==> emit (Payload := BiscuitPayload) .div
+  , strLit       ==> emitWithSpan (Payload := BiscuitPayload) .str (act% biscuitSpanStr)
+  , dateLit      ==> emitWithSpan (Payload := BiscuitPayload) .date (act% biscuitSpanStr)
+  , Regex.plus Regex.digit ==> emitInt (Payload := BiscuitPayload) .nat
+  , hexR         ==> emitWithSpan (Payload := BiscuitPayload) .hexBytes (act% biscuitSpanStr)
+  , pkR          ==> emitWithSpan (Payload := BiscuitPayload) .pubKey (act% biscuitSpanStr)
+  , varR         ==> emitWithSpan (Payload := BiscuitPayload) .var (act% biscuitSpanStr)
+  , identR       ==> emitWithSpan (Payload := BiscuitPayload) .ident (act% biscuitSpanStr)
+  ]
+
+private def bTok {ctx : List Type} (k : BiscuitTok) :
+    Hoas ctx SAct BiscuitTok BiscuitPayload (BiscuitPayload k) :=
+  Hoas.tok (Payload := BiscuitPayload) k
+
+private def bWk1 {ctx : List Type} {α β : Type}
+    (g : Hoas ctx SAct BiscuitTok BiscuitPayload α) :
+    Hoas (β :: ctx) SAct BiscuitTok BiscuitPayload α :=
+  ⟨fun r => g.run (fun i => r (.there i))⟩
+
+def biscuitGrammar : StagedGrammar BiscuitTok BiscuitPayload BiscuitCounts :=
+  let termG : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+    fix fun term =>
+      let arrTail : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+        (bTok .rbrack $>> const% (0 : Nat))
+        <|> (foldL1 (act% biscuitAddNat) term (bTok .comma *>> term) <<* bTok .rbrack)
+      let braceAfterFirst : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+        (bTok .colon *>>
+          foldL1 (act% biscuitAddNat) term
+            (bTok .comma *>> (act% biscuitAddNat <$$> Hoas.seq (term <<* bTok .colon) term))
+          <<* bTok .rbrace)
+        <|> (manyFoldL (act% biscuitAddNat) (const% (0 : Nat)) (bTok .comma *>> term) <<* bTok .rbrace)
+      let braceTail : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+        (bTok .rbrace $>> const% (0 : Nat))
+        <|> (bTok .comma *>> bTok .rbrace $>> const% (0 : Nat))
+        <|> (act% biscuitAddNat <$$> Hoas.seq term braceAfterFirst)
+      choice
+        [ act% biscuitStrLen <$$> bTok .var
+        , act% biscuitStrLen <$$> bTok .str
+        , act% biscuitStrLen <$$> bTok .date
+        , act% biscuitIntTag <$$> bTok .nat
+        , act% biscuitIntTag <$$> (bTok .minus *>> bTok .nat)
+        , act% biscuitStrLen <$$> bTok .hexBytes
+        , bTok .kwBool $>> const% (1 : Nat)
+        , bTok .kwNull $>> const% (1 : Nat)
+        , bTok .lbrack *>> arrTail
+        , bTok .lbrace *>> braceTail
+        ]
+  share termG fun termRef =>
+    let predG : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+      act% biscuitAddNat <$$>
+        Hoas.seq
+          (act% biscuitStrLen <$$> bTok .ident)
+          (between (bTok .lparen) (bTok .rparen)
+            (foldL1 (act% biscuitAddNat) termRef (bTok .comma *>> termRef)))
+    let scopeG {c : List Type} : Hoas c SAct BiscuitTok BiscuitPayload Nat :=
+      (bTok .kwScope $>> const% (1 : Nat))
+      <|> (act% biscuitStrLen <$$> bTok .pubKey)
+    let scopesG {c : List Type} : Hoas c SAct BiscuitTok BiscuitPayload Nat :=
+      foldL1 (act% biscuitAddNat) scopeG (bTok .comma *>> scopeG)
+    let exprG : Hoas _ SAct BiscuitTok BiscuitPayload Nat :=
+      fix fun expr =>
+        let termInExpr := bWk1 termRef
+        let primary :=
+          between (bTok .lparen) (bTok .rparen) expr <|> termInExpr
+        let methodArgs :=
+          (bTok .rparen $>> const% (0 : Nat)) <|> (expr <<* bTok .rparen)
+        let postOp : Hoas _ SAct BiscuitTok BiscuitPayload (Nat → Nat) :=
+          (act% biscuitMethodOp <$$>
+            Hoas.seq (bTok .dot *>> (act% biscuitStrLen <$$> bTok .ident)) (bTok .lparen *>> methodArgs))
+          <|> (act% biscuitIndexOp <$$> (bTok .lbrack *>> expr <<* bTok .rbrack))
+        let preOp : Hoas _ SAct BiscuitTok BiscuitPayload (Nat → Nat) :=
+          bTok .bang $>> const% biscuitNotOp
+        let binTok (k : BiscuitTok) : Hoas _ SAct BiscuitTok BiscuitPayload (Nat → Nat → Nat) :=
+          bTok k $>> const% biscuitBinOp
+        let levels : List (PrecLevel _ BiscuitTok BiscuitPayload Nat) :=
+          [ { assoc := .left,     ops := [binTok .oror] }
+          , { assoc := .left,     ops := [binTok .andand] }
+          , { assoc := .nonAssoc, ops := [binTok .eq, binTok .ne, binTok .heq, binTok .hne,
+                                          binTok .le, binTok .ge, binTok .lt, binTok .gt] }
+          , { assoc := .left,     ops := [binTok .caret] }
+          , { assoc := .left,     ops := [binTok .pipe] }
+          , { assoc := .left,     ops := [binTok .amp] }
+          , { assoc := .left,     ops := [binTok .plus, binTok .minus] }
+          , { assoc := .left,     ops := [binTok .mul, binTok .div] }
+          ]
+        precedenceTable primary levels (prefixOp := some preOp) (postfixOp := some postOp)
+    share predG fun predRef =>
+    share (bWk1 scopesG) fun scopesRef =>
+      let predRef2 := bWk1 predRef
+      let exprInBody := bWk1 (bWk1 exprG)
+      let bodyItem := predRef2 <|> exprInBody
+      let ruleBody :=
+        act% biscuitAddNat <$$>
+          Hoas.seq
+            (foldL1 (act% biscuitAddNat) bodyItem (bTok .comma *>> bodyItem))
+            ((bTok .kwTrusting *>> scopesRef) <|> eps (const% (0 : Nat)))
+      share ruleBody fun bodyRef =>
+        let predRef3 := bWk1 predRef2
+        let scopesRef3 := bWk1 scopesRef
+        let queries :=
+          foldL1 (act% biscuitAddNat) bodyRef (bTok .kwOr *>> bodyRef)
+        share queries fun queriesRef =>
+          let predRef4 := bWk1 predRef3
+          let bodyRef4 := bWk1 bodyRef
+          let scopesRef4 := bWk1 scopesRef3
+          let stmt : Hoas _ SAct BiscuitTok BiscuitPayload BiscuitCounts :=
+            choice
+              [ act% biscuitMkCheck <$$>
+                  (bTok .kwCheck *>> (bTok .kwIf <|> bTok .kwAll) *>> queriesRef <<* bTok .semi)
+              , act% biscuitMkCheck <$$>
+                  (bTok .kwReject *>> bTok .kwIf *>> queriesRef <<* bTok .semi)
+              , act% biscuitMkPolicy <$$>
+                  (bTok .kwPolicy *>> bTok .kwIf *>> queriesRef <<* bTok .semi)
+              , act% biscuitMkFactOrRule <$$>
+                  (Hoas.seq predRef4
+                    ((act% biscuitMkRuleTail <$$> (bTok .larrow *>> bodyRef4))
+                      <|> eps (const% (false, (0 : Nat))))
+                    <<* bTok .semi)
+              ]
+          let optBlockTrust :=
+            ((bTok .kwTrusting *>> scopesRef4 <<* bTok .semi) $>> const% ()) <|> epsUnit
+          optBlockTrust *>> manyFoldL (act% biscuitAddCounts) (const% ({} : BiscuitCounts)) stmt
 
 end LaspBench

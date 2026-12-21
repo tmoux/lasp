@@ -4,7 +4,7 @@ import LaspBenchLib.Grammars
 /-!
 # LaspBenchLib.ParsecBaseline
 
-All 10 benchmark grammars implemented using Lean 4's standard library parser
+All 11 benchmark grammars implemented using Lean 4's standard library parser
 combinator library `Std.Internal.Parsec.ByteArray` for apples-to-apples
 throughput comparison against `lasp-fused`.
 -/
@@ -597,5 +597,387 @@ private partial def promLoop (acc : Int) : Parser Int := do
 
 def runProm (bs : ByteArray) : Except String Int :=
   (promLoop 0 <* eof).run bs
+
+-- 11. Eclipse Biscuit v3.3 Datalog
+private def getIt : Parser ByteArray.Iterator := fun it => .success it it
+private def setIt (it : ByteArray.Iterator) : Parser Unit := fun _ => .success it ()
+
+private def isBiscuitIdentStart (b : UInt8) : Bool :=
+  isAlpha b || b >= 0x80
+
+private def isBiscuitIdentCont (b : UInt8) : Bool :=
+  isAlphaNum b || b == 95 || b == 58 || b >= 0x80
+
+private partial def skipBiscuitBlockCmt : Parser Unit := do
+  let b ← any
+  if b == 42 then -- '*'
+    match ← peek? with
+    | some 47 => skip -- '/'
+    | _ => skipBiscuitBlockCmt
+  else skipBiscuitBlockCmt
+
+private partial def skipBiscuitWs : Parser Unit := do
+  skipWs
+  match ← peek? with
+  | some 47 => -- '/'
+    let it ← getIt
+    skip
+    match ← peek? with
+    | some 47 => -- '//'
+      skip
+      skipWhileP (fun b => b != 10)
+      skipBiscuitWs
+    | some 42 => -- '/*'
+      skip
+      skipBiscuitBlockCmt
+      skipBiscuitWs
+    | _ => setIt it
+  | _ => pure ()
+
+private def biscuitIdentStr : Parser String := do
+  skipBiscuitWs
+  let it0 ← getIt
+  let _ ← satisfy isBiscuitIdentStart
+  skipWhileP isBiscuitIdentCont
+  let it1 ← getIt
+  pure (String.fromUTF8! (it0.array.extract it0.idx it1.idx))
+
+private def biscuitTryKw (kw : String) : Parser Bool := do
+  skipBiscuitWs
+  let it0 ← getIt
+  match ← peek? with
+  | some b =>
+    if isBiscuitIdentStart b then
+      skip
+      skipWhileP isBiscuitIdentCont
+      let it1 ← getIt
+      let s := String.fromUTF8! (it0.array.extract it0.idx it1.idx)
+      if s == kw then pure true
+      else setIt it0; pure false
+    else pure false
+  | none => pure false
+
+private partial def skipBiscuitStrBody : Parser Unit := do
+  let b ← any
+  if b == 34 then pure ()
+  else if b == 92 then let _ ← any; skipBiscuitStrBody
+  else skipBiscuitStrBody
+
+private def biscuitDateTail : Parser Unit := do
+  expectByte 45
+  let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  expectByte 45
+  let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  let _ ← satisfy (fun b => b == 84 || b == 116) -- T / t
+  let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  expectByte 58
+  let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  expectByte 58
+  let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  if (← peek?) == some 46 then
+    skip
+    let _ ← satisfy isDigit; skipWhileP isDigit
+  match ← peek? with
+  | some 90 | some 122 => skip -- Z / z
+  | some 43 | some 45 =>
+    skip
+    let _ ← satisfy isDigit; let _ ← satisfy isDigit
+    expectByte 58
+    let _ ← satisfy isDigit; let _ ← satisfy isDigit
+  | _ => fail "expected date timezone"
+
+private def biscuitScopeP : Parser Nat := do
+  skipBiscuitWs
+  let it0 ← getIt
+  let w ← biscuitIdentStr
+  if w == "authority" || w == "previous" then
+    pure 1
+  else if w == "ed25519" || w == "secp256r1" || w == "secp384r1" then
+    expectByte 47 -- '/'
+    let _ ← satisfy isHex; skipWhileP isHex
+    let it1 ← getIt
+    pure (it1.idx - it0.idx)
+  else
+    fail s!"unexpected scope '{w}'"
+
+private partial def biscuitScopesLoop (acc : Nat) : Parser Nat := do
+  skipBiscuitWs
+  if (← peek?) == some 44 then
+    skip
+    let n ← biscuitScopeP
+    biscuitScopesLoop (acc + n)
+  else pure acc
+
+private def biscuitScopesP : Parser Nat := do
+  let n ← biscuitScopeP
+  biscuitScopesLoop n
+
+private def biscuitBinOpP : Parser Bool := do
+  skipBiscuitWs
+  let it0 ← getIt
+  match ← peek? with
+  | some 42 | some 43 | some 45 | some 47 | some 94 => skip; pure true -- * + - / ^
+  | some 38 => -- & or &&
+    skip
+    if (← peek?) == some 38 then skip
+    pure true
+  | some 124 => -- | or ||
+    skip
+    if (← peek?) == some 124 then skip
+    pure true
+  | some 60 => -- < or <= (not <-)
+    skip
+    match ← peek? with
+    | some 61 => skip; pure true
+    | some 45 => setIt it0; pure false
+    | _ => pure true
+  | some 62 => -- > or >=
+    skip
+    if (← peek?) == some 61 then skip
+    pure true
+  | some 61 => -- == or ===
+    skip
+    if (← peek?) == some 61 then
+      skip
+      if (← peek?) == some 61 then skip
+      pure true
+    else
+      setIt it0
+      pure false
+  | some 33 => -- != or !==
+    skip
+    if (← peek?) == some 61 then
+      skip
+      if (← peek?) == some 61 then skip
+      pure true
+    else
+      setIt it0
+      pure false
+  | _ => pure false
+
+mutual
+
+private partial def biscuitTermListLoop (acc : Nat) : Parser Nat := do
+  skipBiscuitWs
+  if (← peek?) == some 44 then
+    skip
+    let t ← biscuitTermP
+    biscuitTermListLoop (acc + t)
+  else pure acc
+
+private partial def biscuitMapEntriesLoop (acc : Nat) : Parser Nat := do
+  skipBiscuitWs
+  if (← peek?) == some 44 then
+    skip
+    let k ← biscuitTermP
+    skipBiscuitWs; expectByte 58
+    let v ← biscuitTermP
+    biscuitMapEntriesLoop (acc + k + v)
+  else pure acc
+
+private partial def biscuitTermP : Parser Nat := do
+  skipBiscuitWs
+  let it0 ← getIt
+  match ← peek? with
+  | some 36 => -- '$' var
+    skip
+    let _ ← satisfy isBiscuitIdentCont; skipWhileP isBiscuitIdentCont
+    let it1 ← getIt
+    pure (it1.idx - it0.idx)
+  | some 34 => -- '"' string
+    skip; skipBiscuitStrBody
+    let it1 ← getIt
+    pure (String.fromUTF8! (it0.array.extract it0.idx it1.idx)).length
+  | some 45 => -- '-' negative int
+    skip
+    let _ ← satisfy isDigit; skipWhileP isDigit
+    pure 1
+  | some 91 => -- '[' array
+    skip; skipBiscuitWs
+    if (← peek?) == some 93 then skip; pure 0
+    else
+      let t0 ← biscuitTermP
+      let n ← biscuitTermListLoop t0
+      skipBiscuitWs; expectByte 93
+      pure n
+  | some 123 => -- '{' map or set
+    skip; skipBiscuitWs
+    match ← peek? with
+    | some 125 => skip; pure 0
+    | some 44 => skip; skipBiscuitWs; expectByte 125; pure 0
+    | _ =>
+      let t0 ← biscuitTermP
+      skipBiscuitWs
+      if (← peek?) == some 58 then
+        skip
+        let v0 ← biscuitTermP
+        let n ← biscuitMapEntriesLoop (t0 + v0)
+        skipBiscuitWs; expectByte 125
+        pure n
+      else
+        let n ← biscuitTermListLoop t0
+        skipBiscuitWs; expectByte 125
+        pure n
+  | some b =>
+    if isDigit b then
+      skip; skipWhileP isDigit
+      let itAfterDigits ← getIt
+      let isDate ← (do biscuitDateTail; pure true) <|> (do setIt itAfterDigits; pure false)
+      if isDate then
+        let it1 ← getIt
+        pure (it1.idx - it0.idx)
+      else pure 1
+    else if isBiscuitIdentStart b then
+      let w ← biscuitIdentStr
+      if w.startsWith "hex:" then pure w.length
+      else if w == "true" || w == "false" || w == "null" then pure 1
+      else fail s!"unexpected identifier '{w}' in term"
+    else fail s!"unexpected byte {b} in Biscuit term"
+  | none => fail "unexpected eof in Biscuit term"
+
+private partial def biscuitPostfixLoop (acc : Nat) : Parser Nat := do
+  skipBiscuitWs
+  match ← peek? with
+  | some 46 => -- '.' method call
+    skip
+    let m ← biscuitIdentStr
+    skipBiscuitWs; expectByte 40; skipBiscuitWs
+    let argN ←
+      if (← peek?) == some 41 then skip; pure 0
+      else
+        let e ← biscuitExprP
+        skipBiscuitWs; expectByte 41
+        pure e
+    biscuitPostfixLoop (acc + m.length + argN + 1)
+  | some 91 => -- '[' index
+    skip
+    let idx ← biscuitExprP
+    skipBiscuitWs; expectByte 93
+    biscuitPostfixLoop (acc + idx + 1)
+  | _ => pure acc
+
+private partial def biscuitUnaryP : Parser Nat := do
+  skipBiscuitWs
+  if (← peek?) == some 33 then -- '!'
+    skip
+    let u ← biscuitUnaryP
+    pure (u + 1)
+  else
+    let prim ←
+      if (← peek?) == some 40 then
+        skip
+        let e ← biscuitExprP
+        skipBiscuitWs; expectByte 41
+        pure e
+      else biscuitTermP
+    biscuitPostfixLoop prim
+
+private partial def biscuitExprLoop (acc : Nat) : Parser Nat := do
+  if ← biscuitBinOpP then
+    let rhs ← biscuitUnaryP
+    biscuitExprLoop (acc + rhs + 1)
+  else pure acc
+
+private partial def biscuitExprP : Parser Nat := do
+  let lhs ← biscuitUnaryP
+  biscuitExprLoop lhs
+
+end
+
+private def biscuitPredP : Parser Nat := do
+  let name ← biscuitIdentStr
+  skipBiscuitWs; expectByte 40
+  let t0 ← biscuitTermP
+  let n ← biscuitTermListLoop t0
+  skipBiscuitWs; expectByte 41
+  pure (name.length + n)
+
+private def biscuitBodyItemP : Parser Nat := do
+  skipBiscuitWs
+  let it0 ← getIt
+  match ← peek? with
+  | some b =>
+    if isBiscuitIdentStart b then
+      let w ← biscuitIdentStr
+      if w == "true" || w == "false" || w == "null" || w.startsWith "hex:" then
+        setIt it0
+        biscuitExprP
+      else
+        setIt it0
+        biscuitPredP
+    else biscuitExprP
+  | none => fail "unexpected eof in Biscuit rule body"
+
+private partial def biscuitBodyItemsLoop (acc : Nat) : Parser Nat := do
+  skipBiscuitWs
+  if (← peek?) == some 44 then
+    skip
+    let item ← biscuitBodyItemP
+    biscuitBodyItemsLoop (acc + item)
+  else pure acc
+
+private def biscuitRuleBodyP : Parser Nat := do
+  let n0 ← biscuitBodyItemP
+  let n1 ← biscuitBodyItemsLoop n0
+  let sN ←
+    if ← biscuitTryKw "trusting" then biscuitScopesP
+    else pure 0
+  pure (n1 + sN)
+
+private partial def biscuitQueriesLoop (acc : Nat) : Parser Nat := do
+  if ← biscuitTryKw "or" then
+    let b ← biscuitRuleBodyP
+    biscuitQueriesLoop (acc + b)
+  else pure acc
+
+private def biscuitQueriesP : Parser Nat := do
+  let b0 ← biscuitRuleBodyP
+  biscuitQueriesLoop b0
+
+private partial def biscuitStmtsLoop (acc : BiscuitCounts) : Parser BiscuitCounts := do
+  skipBiscuitWs
+  match ← peek? with
+  | none => pure acc
+  | some _ =>
+    let stmtCounts ←
+      if ← biscuitTryKw "check" then
+        if (← biscuitTryKw "if") || (← biscuitTryKw "all") then
+          let q ← biscuitQueriesP
+          skipBiscuitWs; expectByte 59
+          pure ({ checks := 1, nodes := q } : BiscuitCounts)
+        else fail "expected 'if' or 'all' after 'check'"
+      else if ← biscuitTryKw "reject" then
+        if ← biscuitTryKw "if" then
+          let q ← biscuitQueriesP
+          skipBiscuitWs; expectByte 59
+          pure ({ checks := 1, nodes := q } : BiscuitCounts)
+        else fail "expected 'if' after 'reject'"
+      else if (← biscuitTryKw "allow") || (← biscuitTryKw "deny") then
+        if ← biscuitTryKw "if" then
+          let q ← biscuitQueriesP
+          skipBiscuitWs; expectByte 59
+          pure ({ policies := 1, nodes := q } : BiscuitCounts)
+        else fail "expected 'if' after policy keyword"
+      else
+        let p ← biscuitPredP
+        skipBiscuitWs
+        if (← peek?) == some 60 then -- '<-'
+          expectStr "<-"
+          let b ← biscuitRuleBodyP
+          skipBiscuitWs; expectByte 59
+          pure ({ rules := 1, nodes := p + b } : BiscuitCounts)
+        else
+          expectByte 59
+          pure ({ facts := 1, nodes := p } : BiscuitCounts)
+    biscuitStmtsLoop (biscuitAddCounts (acc, stmtCounts))
+
+private def biscuitProgramP : Parser BiscuitCounts := do
+  if ← biscuitTryKw "trusting" then
+    let _ ← biscuitScopesP
+    skipBiscuitWs; expectByte 59
+  biscuitStmtsLoop {}
+
+def runBiscuit (bs : ByteArray) : Except String BiscuitCounts :=
+  (biscuitProgramP <* skipBiscuitWs <* eof).run bs
 
 end LaspBench.ParsecBaseline
