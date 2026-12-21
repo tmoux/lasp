@@ -50,29 +50,45 @@ instance : ToString LexerError where
     | .emptyLexer => "lexer has no rules"
     | .nullableRule i => s!"lexer rule #{i} is nullable (matches empty input); all lexer rules must consume ≥ 1 byte"
 
+/-- A priority-tagged raw regular expression (Option B, flex/re2c-style lexing without `mkCompl`).
+    Smaller `priority` wins equal-length ties. -/
+structure PriorityRegex where
+  priority : Nat
+  regex    : Regex
+  deriving BEq, DecidableEq, Repr, Hashable, Inhabited
+
 /--
 A canonicalized lexer rule carrying a **compile-time proof** that its regex is
-non-nullable (`hNonNull : regex.nullable = false`). This statically guarantees
-every matched token or skipped lexeme strictly advances the input cursor.
+non-nullable (`hNonNull : regex.nullable = false`), together with its Option B
+priority-tagged raw regex (`priority`, `rawRegex`, `hRawNonNull`) free of
+`mkCompl` wrappers. This statically guarantees every matched token or skipped
+lexeme strictly advances the input cursor.
 -/
 structure CanonRule (arr : Type → Type → Type) (S : Type) (Tok : Type) (Payload : Tok → Type) where
-  regex    : Regex
-  action   : LexAction arr S Tok Payload
-  hNonNull : regex.nullable = false
+  regex       : Regex
+  action      : LexAction arr S Tok Payload
+  hNonNull    : regex.nullable = false
+  priority    : Nat := 0
+  rawRegex    : Regex
+  hRawNonNull : rawRegex.nullable = false
 
 /--
 Canonicalized lexer:
 - `skipRegex` is the union of all canonicalized skip rules (also proved non-nullable).
 - `tokenRules` are the canonicalized token-emitting rules, each proved non-nullable
-  and constructed to be pairwise disjoint via priority-respecting complementation.
-- `allRules` preserves the full list of canonicalized rules (skip + token) for
-  formal disjointness and priority-preservation proofs.
+  and carrying both its Option B `(priority, rawRegex)` and disjointified `regex`.
+- `allRules` preserves the full priority-ordered list of canonicalized rules (skip + token)
+  for formal disjointness and priority-preservation proofs.
+- `skipRules` / `rawSkipRegex` preserve the Option B `mkCompl`-free skip rules.
 -/
 structure CanonicalLexer (arr : Type → Type → Type) (S : Type) (Tok : Type) (Payload : Tok → Type) where
-  skipRegex    : Regex
-  hSkipNonNull : skipRegex.nullable = false
-  tokenRules   : List (CanonRule arr S Tok Payload)
-  allRules     : List (CanonRule arr S Tok Payload)
+  skipRegex       : Regex
+  hSkipNonNull    : skipRegex.nullable = false
+  tokenRules      : List (CanonRule arr S Tok Payload)
+  allRules        : List (CanonRule arr S Tok Payload)
+  skipRules       : List (CanonRule arr S Tok Payload) := []
+  rawSkipRegex    : Regex
+  hRawSkipNonNull : rawSkipRegex.nullable = false
 
 namespace Lexer
 
@@ -105,6 +121,9 @@ def canonLoop
     (seen : Regex)
     (skipAcc : Regex)
     (hSkipAcc : skipAcc.nullable = false)
+    (rawSkipAcc : Regex)
+    (hRawSkipAcc : rawSkipAcc.nullable = false)
+    (skipRuleAcc : List (CanonRule arr S Tok Payload))
     (tokAcc : List (CanonRule arr S Tok Payload))
     (allAcc : List (CanonRule arr S Tok Payload)) :
     List (LexRule arr S Tok Payload) →
@@ -115,6 +134,9 @@ def canonLoop
       hSkipNonNull := hSkipAcc
       tokenRules := tokAcc.reverse
       allRules := allAcc.reverse
+      skipRules := skipRuleAcc.reverse
+      rawSkipRegex := rawSkipAcc
+      hRawSkipNonNull := hRawSkipAcc
     }
   | rule :: rest =>
     if hNull : rule.regex.nullable = true then
@@ -124,28 +146,37 @@ def canonLoop
       let disj := Regex.mkInter rule.regex (Regex.mkCompl seen)
       have hDisj : disj.nullable = false := mkInter_nonNull_left rule.regex (Regex.mkCompl seen) hFalse
       let seen' := Regex.mkAlt seen rule.regex
-      let crule : CanonRule arr S Tok Payload := ⟨disj, rule.action, hDisj⟩
+      let crule : CanonRule arr S Tok Payload :=
+        { regex := disj
+          action := rule.action
+          hNonNull := hDisj
+          priority := idx
+          rawRegex := rule.regex
+          hRawNonNull := hFalse }
       match rule.action with
       | .skip =>
         let skipAcc' := Regex.mkAlt skipAcc disj
         have hSkipAcc' : skipAcc'.nullable = false := mkAlt_nonNull skipAcc disj hSkipAcc hDisj
-        canonLoop (idx + 1) seen' skipAcc' hSkipAcc' tokAcc (crule :: allAcc) rest
+        let rawSkipAcc' := Regex.mkAlt rawSkipAcc rule.regex
+        have hRawSkipAcc' : rawSkipAcc'.nullable = false := mkAlt_nonNull rawSkipAcc rule.regex hRawSkipAcc hFalse
+        canonLoop (idx + 1) seen' skipAcc' hSkipAcc' rawSkipAcc' hRawSkipAcc'
+          (crule :: skipRuleAcc) tokAcc (crule :: allAcc) rest
       | _ =>
-        canonLoop (idx + 1) seen' skipAcc hSkipAcc (crule :: tokAcc) (crule :: allAcc) rest
+        canonLoop (idx + 1) seen' skipAcc hSkipAcc rawSkipAcc hRawSkipAcc
+          skipRuleAcc (crule :: tokAcc) (crule :: allAcc) rest
 
 /--
 Canonicalize a priority-ordered `Lexer`:
 1. Rejects empty lexers and any nullable rule.
-2. Replaces each rule `r_i` with `r_i ∩ ¬(r_0 ∪ ... ∪ r_{i-1})` so all
-   canonicalized rules are **pairwise disjoint** while preserving longest-match
-   and priority semantics.
-3. Attaches a static proof `hNonNull : r_i'.nullable = false` to every rule!
+2. Preserves each rule's Option B `(priority, rawRegex)` (no `mkCompl` wrapper)
+   alongside its denotational disjointified regex `r_i ∩ ¬(r_0 ∪ ... ∪ r_{i-1})`.
+3. Attaches static non-nullability proofs (`hNonNull`, `hRawNonNull`) to every rule!
 -/
 def canonicalize (rules : Lexer arr S Tok Payload) :
     Except LexerError (CanonicalLexer arr S Tok Payload) :=
   match rules with
   | [] => .error .emptyLexer
-  | _ => canonLoop 0 .bot .bot rfl [] [] rules
+  | _ => canonLoop 0 .bot .bot rfl .bot rfl [] [] [] rules
 
 /-- Parse an unsigned ASCII base-10 integer from a `ByteArray` slice `[start, stop)`. -/
 @[inline] def parseAsciiInt (bs : ByteArray) (start stop : Nat) : Int := Id.run do
