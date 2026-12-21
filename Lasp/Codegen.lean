@@ -64,38 +64,41 @@ inductive PlanStep where
   deriving Repr, BEq
 
 structure PlanProd where
-  regex       : Regex
+  priority    : Nat
+  rawRegex    : Regex
   payload     : PlanPayload
   seq         : List PlanStep
   usesPayload : Bool
   deriving Repr, BEq
 
 structure PlanNT where
-  ntIdx   : Nat
-  errorId : Nat
-  prods   : List PlanProd
-  skip    : Regex
-  reject  : Regex
-  eps     : Option ActExpr
+  ntIdx       : Nat
+  errorId     : Nat
+  prods       : List PlanProd
+  skipRules   : List PriorityRegex
+  rejectRules : List PriorityRegex
+  eps         : Option ActExpr
   deriving Repr, BEq, Inhabited
 
 structure PlanLoop where
-  loopIdx : Nat
-  errorId : Nat
-  step    : ActExpr
-  prods   : List PlanProd
-  skip    : Regex
-  reject  : Regex
+  loopIdx     : Nat
+  errorId     : Nat
+  step        : ActExpr
+  prods       : List PlanProd
+  skipRules   : List PriorityRegex
+  rejectRules : List PriorityRegex
   deriving Repr, BEq, Inhabited
 
 structure CompiledPlan where
-  startNT    : Nat
-  skipRegex  : Regex
-  nts        : Array PlanNT
-  loops      : Array PlanLoop
-  errorTable : Array (List ErrorItem)
-  dgnfStats  : DGNFStats
-  fusedStats : FusedStats
+  startNT             : Nat
+  rawSkipRegex        : Regex
+  skipRules           : List PriorityRegex
+  trailingRejectRules : List PriorityRegex
+  nts                 : Array PlanNT
+  loops               : Array PlanLoop
+  errorTable          : Array (List ErrorItem)
+  dgnfStats           : DGNFStats
+  fusedStats          : FusedStats
   deriving Repr
 
 -- ---------------------------------------------------------------------------
@@ -120,18 +123,22 @@ private def eraseProd (p : FusedProd ntSig loopSig SAct ByteArray r) : PlanProd 
   let pl := erasePayload p.payload
   let sq := eraseSeq p.seq
   let uses := p.seq.usesInput
-  { regex := p.regex, payload := pl, seq := sq, usesPayload := uses }
+  { priority := p.priority, rawRegex := p.rawRegex, payload := pl, seq := sq, usesPayload := uses }
 
 private def eraseNTs (idx : Nat) :
     {sig : List Type} → HList (FusedNT ntSig loopSig SAct ByteArray) sig → List PlanNT
   | [], .nil => []
   | _ :: _, .cons d ds =>
+    let skipPRs :=
+      if d.skipRules.isEmpty && d.skip != .bot then [⟨0, d.skip⟩] else d.skipRules
+    let rejPRs :=
+      if d.rejectRules.isEmpty && d.reject != .bot then [⟨0, d.reject⟩] else d.rejectRules
     let pnt : PlanNT :=
       { ntIdx := idx
         errorId := d.errorId
         prods := d.prods.map eraseProd
-        skip := d.skip
-        reject := d.reject
+        skipRules := skipPRs
+        rejectRules := rejPRs
         eps := d.eps.map (·.expr) }
     pnt :: eraseNTs (idx + 1) ds
 
@@ -139,13 +146,17 @@ private def eraseLoops (idx : Nat) :
     {sig : List Type} → HList (FusedLoop ntSig loopSig SAct ByteArray) sig → List PlanLoop
   | [], .nil => []
   | _ :: _, .cons d ds =>
+    let skipPRs :=
+      if d.skipRules.isEmpty && d.skip != .bot then [⟨0, d.skip⟩] else d.skipRules
+    let rejPRs :=
+      if d.rejectRules.isEmpty && d.reject != .bot then [⟨0, d.reject⟩] else d.rejectRules
     let pl : PlanLoop :=
       { loopIdx := idx
         errorId := d.errorId
         step := d.step.expr
         prods := d.prods.map eraseProd
-        skip := d.skip
-        reject := d.reject }
+        skipRules := skipPRs
+        rejectRules := rejPRs }
     pl :: eraseLoops (idx + 1) ds
 
 /--
@@ -168,9 +179,14 @@ def buildPlan {Tok : Type} [DecidableEq Tok] [TokenName Tok]
     | .ok checked =>
       let dgnf := DGNFNorm.normalize checked
       let fused := Fusion.fuse canonLex dgnf
+      let skipPRs :=
+        if fused.skipRules.isEmpty && fused.rawSkipRegex != .bot then [⟨0, fused.rawSkipRegex⟩]
+        else fused.skipRules
       .ok {
         startNT := fused.start.toNat
-        skipRegex := fused.skipRegex
+        rawSkipRegex := fused.rawSkipRegex
+        skipRules := skipPRs
+        trailingRejectRules := fused.trailingRejectRules
         nts := (eraseNTs 0 fused.nts).toArray
         loops := (eraseLoops 0 fused.loops).toArray
         errorTable := fused.errorTable
@@ -383,23 +399,46 @@ private structure CompiledDFA where
   needsLongestMatch : Bool
   deriving BEq, Repr, Hashable
 
-private abbrev DFAKey := List Regex × Regex × Regex
+private abbrev DFAKey := List Regex × List Regex × List Regex
 
 private def isDeadKey (k : DFAKey) : Bool :=
-  k.2.1 == .bot && k.2.2 == .bot && k.1.all (· == .bot)
+  k.1.all (· == .bot) && k.2.1.all (· == .bot) && k.2.2.all (· == .bot)
 
-private def keyAccept (k : DFAKey) : Option AcceptKind := Id.run do
+/-- Option B priority-ordered accepting-kind resolution (matches `Fusion.longestMatchPriority`):
+    among all nullable entries across `prods`, `skipRules`, and `rejectRules`, the candidate
+    with strictly smallest `priority : Nat` wins equal-length ties (zero `mkCompl`). -/
+private def keyAccept (prodPrios skipPrios rejPrios : Array Nat) (k : DFAKey) :
+    Option AcceptKind := Id.run do
+  let mut winPrio : Option Nat := none
+  let mut winKind : Option AcceptKind := none
   let mut idx := 0
   for r in k.1 do
     if r.nullable then
-      return some (.prod idx)
+      let prio := prodPrios[idx]!
+      match winPrio with
+      | none => winPrio := some prio; winKind := some (.prod idx)
+      | some wp => if prio < wp then winPrio := some prio; winKind := some (.prod idx)
     idx := idx + 1
-  if k.2.1.nullable then return some .skip
-  if k.2.2.nullable then return some .reject
-  return none
+  let mut sIdx := 0
+  for r in k.2.1 do
+    if r.nullable then
+      let prio := skipPrios[sIdx]!
+      match winPrio with
+      | none => winPrio := some prio; winKind := some .skip
+      | some wp => if prio < wp then winPrio := some prio; winKind := some .skip
+    sIdx := sIdx + 1
+  let mut rIdx := 0
+  for r in k.2.2 do
+    if r.nullable then
+      let prio := rejPrios[rIdx]!
+      match winPrio with
+      | none => winPrio := some prio; winKind := some .reject
+      | some wp => if prio < wp then winPrio := some prio; winKind := some .reject
+    rIdx := rIdx + 1
+  return winKind
 
 private def stepKey (b : UInt8) (k : DFAKey) : DFAKey :=
-  (k.1.map (·.deriv b), k.2.1.deriv b, k.2.2.deriv b)
+  (k.1.map (·.deriv b), k.2.1.map (·.deriv b), k.2.2.map (·.deriv b))
 
 private def acceptKindTag : Option AcceptKind → Nat
   | none => 0
@@ -562,8 +601,15 @@ private def minimizeDFA (dfa : CompiledDFA) : CompiledDFA := Id.run do
   let needsLM := minStates.any fun st => st.accept?.isSome && !st.edges.isEmpty
   return { states := minStates, needsLongestMatch := needsLM }
 
-private def buildDFA (prodRegexes : List Regex) (skipR rejectR : Regex) : CompiledDFA := Id.run do
-  let startKey : DFAKey := (prodRegexes, skipR, rejectR)
+/-- Build and Moore-minimize a priority-tagged Option B DFA directly over raw (`mkCompl`-free)
+    `PriorityRegex` rules for productions, skips, and rejects. -/
+private def buildDFA (prodRules skipRules rejRules : List PriorityRegex) : CompiledDFA := Id.run do
+  let activeSkips := skipRules.filter (·.regex != .bot)
+  let activeRejs := rejRules.filter (·.regex != .bot)
+  let prodPrios := (prodRules.map (·.priority)).toArray
+  let skipPrios := (activeSkips.map (·.priority)).toArray
+  let rejPrios := (activeRejs.map (·.priority)).toArray
+  let startKey : DFAKey := (prodRules.map (·.regex), activeSkips.map (·.regex), activeRejs.map (·.regex))
   if isDeadKey startKey then
     return { states := #[⟨0, none, none, []⟩], needsLongestMatch := false }
   let mut keyToId : Std.HashMap DFAKey Nat := ({} : Std.HashMap DFAKey Nat).insert startKey 0
@@ -575,8 +621,8 @@ private def buildDFA (prodRegexes : List Regex) (skipR rejectR : Regex) : Compil
     let sid := queue[qHead]!
     qHead := qHead + 1
     let k := idToKey[sid]!
-    let acc := keyAccept k
-    let allRegexes := (k.2.1 :: k.2.2 :: k.1).filter (· != .bot)
+    let acc := keyAccept prodPrios skipPrios rejPrios k
+    let allRegexes := (k.2.1 ++ k.2.2 ++ k.1).filter (· != .bot)
     let classes := Regex.charClassesMany allRegexes
     let mut selfSet := ByteSet.empty
     let mut edgeDsts : Array Nat := #[]
@@ -620,55 +666,19 @@ private def firstBytes (r : Regex) : ByteSet := Id.run do
     | none => pure ()
   return acc
 
-/-- Returns `true` iff `r` has at least one non-dead single-byte derivative. -/
-private def regexCanExtend (r : Regex) : Bool :=
-  match r with
-  | .bot => false
-  | _ =>
-    (Regex.charClasses r).any fun cls =>
-      match cls.firstByte with
-      | some b => r.deriv b != .bot
-      | none => false
+/-- Union of raw regexes in a `List PriorityRegex`. -/
+private def unionPriorityRegexes (prs : List PriorityRegex) : Regex :=
+  prs.foldl (fun acc pr => Regex.mkAlt acc pr.regex) .bot
 
 /--
-Exact backtracking-safe skip-factoring conflict check:
+Exact backtracking-safe skip-factoring conflict check over raw (`mkCompl`-free) regexes:
 returns `true` iff some string matched by `skipR` is either also matched by `nonSkipR`
 or is a proper prefix of a string matched by `nonSkipR`.
-
-When `false`:
-- Any complete match `w ∈ L(skipR)` cannot be beaten or tied by any `t ∈ L(nonSkipR)`.
-- Any partial match of `skipR` that fails to complete (e.g., bare `/` when `skipR` has
-  `//...` and `/*...*/`) causes backtracking-safe `skipWs` to return the original `pos`
-  untouched, letting the non-skip DFA match `/` cleanly.
 -/
-private def hasSkipPrefixConflict (skipR nonSkipR : Regex) (maxStates : Nat := 1024) : Bool := Id.run do
-  if skipR == .bot || nonSkipR == .bot then return false
-  if ByteSet.disjoint (firstBytes skipR) (firstBytes nonSkipR) then return false
-  let start := (skipR, nonSkipR)
-  let mut seen : Std.HashSet (Regex × Regex) := ({} : Std.HashSet (Regex × Regex)).insert start
-  let mut queue : Array (Regex × Regex) := #[start]
-  let mut qHead := 0
-  while qHead < queue.size do
-    let (rS, rN) := queue[qHead]!
-    qHead := qHead + 1
-    if rS == .bot || rN == .bot then continue
-    if rS.nullable && (rN.nullable || regexCanExtend rN) then
-      return true
-    let classes := Regex.charClassesMany [rS, rN]
-    for cls in classes do
-      match cls.firstByte with
-      | none => pure ()
-      | some b =>
-        let rS' := rS.deriv b
-        let rN' := rN.deriv b
-        if rS' != .bot && rN' != .bot then
-          let nxt := (rS', rN')
-          if !seen.contains nxt then
-            if seen.size >= maxStates then
-              return true -- conservative fallback if state budget exhausted
-            seen := seen.insert nxt
-            queue := queue.push nxt
-  return false
+private def hasSkipPrefixConflict (skipR nonSkipR : Regex) (maxStates : Nat := 1024) : Bool :=
+  if skipR == .bot || nonSkipR == .bot then false
+  else if ByteSet.disjoint (firstBytes skipR) (firstBytes nonSkipR) then false
+  else Fusion.hasPrefixOrOverlap skipR nonSkipR maxStates
 
 -- ---------------------------------------------------------------------------
 -- 5. Lean 4 Source Code Generation
@@ -793,7 +803,7 @@ private def regexToLiteralBytes : Regex → Option (List UInt8)
 
 /-- Check if `r` matches `[0-9]+` exactly (via its minimal 2-state DFA). -/
 private def isDigitPlusRegex (r : Regex) : Bool :=
-  let dfa := buildDFA [r] .bot .bot
+  let dfa := buildDFA [⟨0, r⟩] [] []
   if dfa.states.size == 2 then
     let st0 := dfa.states[0]!
     let st1 := dfa.states[1]!
@@ -806,7 +816,7 @@ private def isDigitPlusRegex (r : Regex) : Bool :=
   else false
 
 /-- Check if a `PlanNT` is a short literal (1..4 byte) unit leaf NT that can be inlined at call sites.
-    Safe whenever `firstBytes nt.reject` is disjoint from `{firstByte}` (so no reject token can win). -/
+    Safe whenever `firstBytes rejUnion` is disjoint from `{firstByte}` (so no reject token can win). -/
 private def literalLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
     (nid : Nat) : Option (List UInt8 × Bool) :=
   if h : nid < plan.nts.size then
@@ -815,14 +825,16 @@ private def literalLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB
       match nt.prods with
       | [prod] =>
         if prod.seq.isEmpty then
-          match regexToLiteralBytes prod.regex with
+          match regexToLiteralBytes prod.rawRegex with
           | some (c0 :: rest) =>
             let s0 := ByteSet.singleton c0
-            if ByteSet.disjoint (firstBytes nt.reject) s0 then
-              if nt.skip == .bot then some (c0 :: rest, false)
-              else if nt.skip == plan.skipRegex &&
+            let rejUnion := unionPriorityRegexes nt.rejectRules
+            if ByteSet.disjoint (firstBytes rejUnion) s0 then
+              if nt.skipRules.isEmpty then some (c0 :: rest, false)
+              else if nt.skipRules == plan.skipRules &&
+                      plan.trailingRejectRules.isEmpty &&
                       (ByteSet.disjoint skipFB s0 ||
-                       !hasSkipPrefixConflict plan.skipRegex (Regex.mkAlt prod.regex nt.reject)) then
+                       !hasSkipPrefixConflict plan.rawSkipRegex (Regex.mkAlt prod.rawRegex rejUnion)) then
                 some (c0 :: rest, true)
               else none
             else none
@@ -840,12 +852,14 @@ private def intLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : B
     if ntTys[nid]! == .raw "Int" && nt.eps.isNone then
       match nt.prods with
       | [prod] =>
-        if prod.seq.isEmpty && prod.payload == .int && isDigitPlusRegex prod.regex then
-          if ByteSet.disjoint (firstBytes nt.reject) digitByteSet then
-            if nt.skip == .bot then some false
-            else if nt.skip == plan.skipRegex &&
+        if prod.seq.isEmpty && prod.payload == .int && isDigitPlusRegex prod.rawRegex then
+          let rejUnion := unionPriorityRegexes nt.rejectRules
+          if ByteSet.disjoint (firstBytes rejUnion) digitByteSet then
+            if nt.skipRules.isEmpty then some false
+            else if nt.skipRules == plan.skipRules &&
+                    plan.trailingRejectRules.isEmpty &&
                     (ByteSet.disjoint skipFB digitByteSet ||
-                     !hasSkipPrefixConflict plan.skipRegex (Regex.mkAlt prod.regex nt.reject)) then
+                     !hasSkipPrefixConflict plan.rawSkipRegex (Regex.mkAlt prod.rawRegex rejUnion)) then
               some true
             else none
           else none
@@ -1148,14 +1162,17 @@ private def renderEdgesM (edges : List (ByteSet × Nat)) (bVar : String)
     let restSrc ← renderEdgesM rest bVar renderDst fallback indent
     return s!"{indent}if {cond} then\n{dstBody}{indent}else\n{restSrc}"
 
-/-- Emit a standalone shared accumulator-free skip DFA (`skipWs`) for `skipRegex`
-    as its own independent top-level command (outside the grammar's `mutual` blocks). -/
-private def renderSkipDFACmd (skipRegex : Regex) : GenM String := do
-  if skipRegex == .bot then
+/-- Emit a standalone shared accumulator-free skip DFA (`skipWs`) for Option B
+    `skipRules` (and optional `trailingRejectRules`) as its own independent top-level command
+    (outside the grammar's `mutual` blocks). -/
+private def renderSkipDFACmd (skipRules trailingRejRules : List PriorityRegex) : GenM String := do
+  let activeSkips := skipRules.filter (·.regex != .bot)
+  if activeSkips.isEmpty then
     return "@[inline] def skipWs (_bs : ByteArray) (_len : USize) (_hlen : _len = _bs.usize) (pos : USize) : USize := pos\n"
-  let dfa := buildDFA [] skipRegex .bot
+  let dfa := buildDFA [] activeSkips trailingRejRules
+  let noRejects := trailingRejRules.isEmpty
   -- Fast path 1: single-class `s+` (2 states: state 0 transitions to state 1 on `s`, state 1 self-loops on `s`)
-  if dfa.states.size == 2 then
+  if noRejects && dfa.states.size == 2 then
     let st0 := dfa.states[0]!
     let st1 := dfa.states[1]!
     if st0.edges.length == 1 && st0.selfLoop.isNone && st1.edges.isEmpty then
@@ -1164,7 +1181,7 @@ private def renderSkipDFACmd (skipRegex : Regex) : GenM String := do
         let adv ← renderSelfLoopAdvance s0 "pos"
         return s!"@[inline] def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n  {adv}\n"
   -- Fast path 2: `ws+ | commentByte · [^\r\n]*` (3 states: PPM, TOML, Prometheus)
-  if dfa.states.size == 3 then
+  if noRejects && dfa.states.size == 3 then
     let st0 := dfa.states[0]!
     if st0.edges.length == 2 && st0.selfLoop.isNone then
       let checkPair (eWs eCom : ByteSet × Nat) : Option (UInt8 × UInt64 × UInt8) :=
@@ -1186,7 +1203,7 @@ private def renderSkipDFACmd (skipRegex : Regex) : GenM String := do
         return s!"@[inline] def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
                s!"  Lasp.Runtime.scanWsAndLineCommentFast bs len hlen pos ({base.toNat} : UInt8) ({base.toNat} : UInt64) ({mask} : UInt64) ({cByte.toNat} : UInt8)\n"
       | none => pure ()
-  -- General multi-state skip DFA in its own small `mutual ... end` block
+  -- General multi-state backtracking-safe skip DFA (tracks `bestKind`: 0 = none, 1 = skip, 2 = reject)
   let mut bodyAll := ""
   for st in dfa.states do
     let fnName := s!"skip_s{st.id}"
@@ -1199,9 +1216,10 @@ private def renderSkipDFACmd (skipRegex : Regex) : GenM String := do
       | none => pure "pos"
     let (bkExpr, bpExpr) :=
       match st.accept? with
-      | some .skip => ("true", posAfterSelf)
-      | _ => ("hasBest", "bestPos")
-    let finishExpr := s!"(if {bkExpr} then skip_s0 bs len hlen {bpExpr} false {bpExpr} {bpExpr} else startPos)"
+      | some .skip => ("(1 : UInt8)", posAfterSelf)
+      | some .reject => ("(2 : UInt8)", posAfterSelf)
+      | _ => ("bestKind", "bestPos")
+    let finishExpr := s!"(if {bkExpr} == (1 : UInt8) then skip_s0 bs len hlen {bpExpr} (0 : UInt8) {bpExpr} {bpExpr} else startPos)"
     if st.edges.isEmpty then
       body := body ++ s!"    {finishExpr}\n"
     else
@@ -1216,10 +1234,10 @@ private def renderSkipDFACmd (skipRegex : Regex) : GenM String := do
         s!"    else\n      {finishExpr}\n"
     bodyAll := bodyAll ++
       s!"  private partial def {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
-      s!"(startPos : USize) (hasBest : Bool) (bestPos : USize) (pos : USize) : USize :=\n{body}"
+      s!"(startPos : USize) (bestKind : UInt8) (bestPos : USize) (pos : USize) : USize :=\n{body}"
   bodyAll := bodyAll ++
     s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
-    s!"    skip_s0 bs len hlen pos false pos pos\n"
+    s!"    skip_s0 bs len hlen pos (0 : UInt8) pos pos\n"
   return s!"mutual\n{bodyAll}end\n"
 
 /-- Iterative Tarjan's Strongly Connected Components algorithm over `0 .. n-1` restricted
@@ -1790,7 +1808,7 @@ def generateParserCommands (fnName : String) (_lexTermSrc _gramTermSrc : String)
     (opts : CompileOptions := {}) : Array String × Nat :=
   let (ntTys, loopAccTys, loopElemTys) := inferPlanTypes plan startTySrc
   let nsName := s!"LaspGen_{fnName}"
-  let skipFB := firstBytes plan.skipRegex
+  let skipFB := firstBytes plan.rawSkipRegex
   let numNTs := plan.nts.size
   let numLoops := plan.loops.size
   let totalNodes := numNTs + numLoops
@@ -1879,8 +1897,8 @@ def generateParserCommands (fnName : String) (_lexTermSrc _gramTermSrc : String)
   let sccs := tarjanSCC totalNodes active adj
   let genAction : GenM (String × Array String × Nat) := do
     let mut totalStates := 0
-    -- 1. Standalone skipWs command
-    let skipCmd ← renderSkipDFACmd plan.skipRegex
+    -- 1. Standalone skipWs command (with Option B raw skipRules & trailingRejectRules)
+    let skipCmd ← renderSkipDFACmd plan.skipRules plan.trailingRejectRules
     -- 2. Emit SCCs in reverse topological order (callees before callers)
     let mut sccCmds : Array String := Array.mkEmpty sccs.size
     for comp in sccs do
@@ -1890,14 +1908,17 @@ def generateParserCommands (fnName : String) (_lexTermSrc _gramTermSrc : String)
       for node in comp do
         if node < numNTs then
           let nt := plan.nts[node]!
-          let prodRegexes := nt.prods.map (·.regex)
-          let nonSkipAll := prodRegexes.foldl Regex.mkAlt nt.reject
+          let prodRules := nt.prods.map fun p => PriorityRegex.mk p.priority p.rawRegex
+          let rejUnion := unionPriorityRegexes nt.rejectRules
+          let nonSkipAll := prodRules.foldl (fun acc pr => Regex.mkAlt acc pr.regex) rejUnion
           let canFactorSkip :=
-            nt.skip != .bot &&
-            nt.skip == plan.skipRegex &&
-            !hasSkipPrefixConflict plan.skipRegex nonSkipAll
-          let dfaSkip := if canFactorSkip then .bot else nt.skip
-          let dfa := buildDFA prodRegexes dfaSkip nt.reject
+            !nt.skipRules.isEmpty &&
+            nt.skipRules == plan.skipRules &&
+            plan.trailingRejectRules.isEmpty &&
+            plan.rawSkipRegex != .bot &&
+            !hasSkipPrefixConflict plan.rawSkipRegex nonSkipAll
+          let dfaSkips := if canFactorSkip then [] else nt.skipRules
+          let dfa := buildDFA prodRules dfaSkips nt.rejectRules
           totalStates := totalStates + dfa.states.size
           let retUnit := ntTys[nt.ntIdx]! == .unit
           let retTyStr :=
@@ -1911,14 +1932,17 @@ def generateParserCommands (fnName : String) (_lexTermSrc _gramTermSrc : String)
         else
           let lid := node - numNTs
           let l := plan.loops[lid]!
-          let prodRegexes := l.prods.map (·.regex)
-          let nonSkipAll := prodRegexes.foldl Regex.mkAlt l.reject
+          let prodRules := l.prods.map fun p => PriorityRegex.mk p.priority p.rawRegex
+          let rejUnion := unionPriorityRegexes l.rejectRules
+          let nonSkipAll := prodRules.foldl (fun acc pr => Regex.mkAlt acc pr.regex) rejUnion
           let canFactorSkip :=
-            l.skip != .bot &&
-            l.skip == plan.skipRegex &&
-            !hasSkipPrefixConflict plan.skipRegex nonSkipAll
-          let dfaSkip := if canFactorSkip then .bot else l.skip
-          let dfa := buildDFA prodRegexes dfaSkip l.reject
+            !l.skipRules.isEmpty &&
+            l.skipRules == plan.skipRules &&
+            plan.trailingRejectRules.isEmpty &&
+            plan.rawSkipRegex != .bot &&
+            !hasSkipPrefixConflict plan.rawSkipRegex nonSkipAll
+          let dfaSkips := if canFactorSkip then [] else l.skipRules
+          let dfa := buildDFA prodRules dfaSkips l.rejectRules
           totalStates := totalStates + dfa.states.size
           let accTyStr := loopAccTys[l.loopIdx]!.render
           let retTyStr := s!"Lasp.Runtime.ParseRes ({accTyStr})"
