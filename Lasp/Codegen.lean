@@ -1,4 +1,6 @@
 import Lean
+import Std.Data.HashMap
+import Std.Data.HashSet
 import Lasp.Action
 import Lasp.Ctx
 import Lasp.DGNF
@@ -463,6 +465,56 @@ private def firstBytes (r : Regex) : ByteSet := Id.run do
     | none => pure ()
   return acc
 
+/-- Returns `true` iff `r` has at least one non-dead single-byte derivative. -/
+private def regexCanExtend (r : Regex) : Bool :=
+  match r with
+  | .bot => false
+  | _ =>
+    (Regex.charClasses r).any fun cls =>
+      match cls.firstByte with
+      | some b => r.deriv b != .bot
+      | none => false
+
+/--
+Exact backtracking-safe skip-factoring conflict check:
+returns `true` iff some string matched by `skipR` is either also matched by `nonSkipR`
+or is a proper prefix of a string matched by `nonSkipR`.
+
+When `false`:
+- Any complete match `w ∈ L(skipR)` cannot be beaten or tied by any `t ∈ L(nonSkipR)`.
+- Any partial match of `skipR` that fails to complete (e.g., bare `/` when `skipR` has
+  `//...` and `/*...*/`) causes backtracking-safe `skipWs` to return the original `pos`
+  untouched, letting the non-skip DFA match `/` cleanly.
+-/
+private def hasSkipPrefixConflict (skipR nonSkipR : Regex) (maxStates : Nat := 1024) : Bool := Id.run do
+  if skipR == .bot || nonSkipR == .bot then return false
+  if ByteSet.disjoint (firstBytes skipR) (firstBytes nonSkipR) then return false
+  let start := (skipR, nonSkipR)
+  let mut seen : Std.HashSet (Regex × Regex) := ({} : Std.HashSet (Regex × Regex)).insert start
+  let mut queue : Array (Regex × Regex) := #[start]
+  let mut qHead := 0
+  while qHead < queue.size do
+    let (rS, rN) := queue[qHead]!
+    qHead := qHead + 1
+    if rS == .bot || rN == .bot then continue
+    if rS.nullable && (rN.nullable || regexCanExtend rN) then
+      return true
+    let classes := Regex.charClassesMany [rS, rN]
+    for cls in classes do
+      match cls.firstByte with
+      | none => pure ()
+      | some b =>
+        let rS' := rS.deriv b
+        let rN' := rN.deriv b
+        if rS' != .bot && rN' != .bot then
+          let nxt := (rS', rN')
+          if !seen.contains nxt then
+            if seen.size >= maxStates then
+              return true -- conservative fallback if state budget exhausted
+            seen := seen.insert nxt
+            queue := queue.push nxt
+  return false
+
 -- ---------------------------------------------------------------------------
 -- 5. Lean 4 Source Code Generation
 -- ---------------------------------------------------------------------------
@@ -603,7 +655,10 @@ private def literalLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB
             let s0 := ByteSet.singleton c0
             if ByteSet.disjoint (firstBytes nt.reject) s0 then
               if nt.skip == .bot then some (c0 :: rest, false)
-              else if nt.skip == plan.skipRegex && ByteSet.disjoint skipFB s0 then some (c0 :: rest, true)
+              else if nt.skip == plan.skipRegex &&
+                      (ByteSet.disjoint skipFB s0 ||
+                       !hasSkipPrefixConflict plan.skipRegex (Regex.mkAlt prod.regex nt.reject)) then
+                some (c0 :: rest, true)
               else none
             else none
           | _ => none
@@ -623,7 +678,10 @@ private def intLeafInfo (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : B
         if prod.seq.isEmpty && prod.payload == .int && isDigitPlusRegex prod.regex then
           if ByteSet.disjoint (firstBytes nt.reject) digitByteSet then
             if nt.skip == .bot then some false
-            else if nt.skip == plan.skipRegex && ByteSet.disjoint skipFB digitByteSet then some true
+            else if nt.skip == plan.skipRegex &&
+                    (ByteSet.disjoint skipFB digitByteSet ||
+                     !hasSkipPrefixConflict plan.skipRegex (Regex.mkAlt prod.regex nt.reject)) then
+              some true
             else none
           else none
         else none
@@ -918,7 +976,7 @@ private def renderSkipDFA (skipRegex : Regex) : GenM String := do
     let st1 := dfa.states[1]!
     if st0.edges.length == 1 && st0.selfLoop.isNone && st1.edges.isEmpty then
       let (s0, dst0) := st0.edges.head!
-      if dst0 == 1 && st1.selfLoop == some s0 then
+      if dst0 == 1 && st1.accept? == some .skip && st1.selfLoop == some s0 then
         let adv ← renderSelfLoopAdvance s0 "pos"
         return s!"  @[inline] partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n    {adv}\n"
   -- Fast path 2: `ws+ | commentByte · [^\r\n]*` (3 states: PPM, TOML, Prometheus)
@@ -1312,7 +1370,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       let canFactorSkip :=
         nt.skip != .bot &&
         nt.skip == plan.skipRegex &&
-        ByteSet.disjoint skipFB (firstBytes nonSkipAll)
+        !hasSkipPrefixConflict plan.skipRegex nonSkipAll
       let dfaSkip := if canFactorSkip then .bot else nt.skip
       let dfa := buildDFA prodRegexes dfaSkip nt.reject
       totalStates := totalStates + dfa.states.size
@@ -1333,7 +1391,7 @@ def generateParserSource (fnName : String) (lexTermSrc gramTermSrc : String)
       let canFactorSkip :=
         l.skip != .bot &&
         l.skip == plan.skipRegex &&
-        ByteSet.disjoint skipFB (firstBytes nonSkipAll)
+        !hasSkipPrefixConflict plan.skipRegex nonSkipAll
       let dfaSkip := if canFactorSkip then .bot else l.skip
       let dfa := buildDFA prodRegexes dfaSkip l.reject
       totalStates := totalStates + dfa.states.size
