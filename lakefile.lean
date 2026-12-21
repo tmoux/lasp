@@ -17,7 +17,11 @@ extern_lib libleanlasp_simd pkg := do
 
 @[default_target]
 lean_lib «Lasp» where
-  -- Core library, proofs, and staged metaprogramming codegen
+  -- Core library, proofs, and staged metaprogramming codegen.
+  -- Precompiling modules links `libleanlasp_simd` into shared libraries so
+  -- `lake env lean --run` scripts can execute `@[extern]` SIMD primitives
+  -- and `compile_parser` runs at native compiled speed.
+  precompileModules := true
 
 lean_lib «LaspBenchLib» where
   srcDir := "bench"
