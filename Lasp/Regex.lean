@@ -59,13 +59,35 @@ def mkSeq : Regex → Regex → Regex
   | .seq a b, c => mkSeq a (mkSeq b c)
   | a, b => .seq a b
 
-/-- Smart constructor for alternation (merges `ByteSet`s and removes `.bot` / duplicates). -/
+/-- Try merging two `.bytes` regexes under alternation. -/
+def tryMergeAltBytes : Regex → Regex → Option Regex
+  | .bytes s1, .bytes s2 => some (mkBytes (s1.union s2))
+  | _, _ => none
+
+/-- Insert a non-`.alt`, non-`.bot` branch `a` into a right-associated `.alt` chain `b`,
+    merging `.bytes` leaves and deduplicating identical branches across the spine. -/
+def insertAlt (a : Regex) : Regex → Regex
+  | .bot => a
+  | .alt x y =>
+    if a == x then .alt x y
+    else
+      match tryMergeAltBytes a x with
+      | some m => if m == .bot then y else .alt m y
+      | none => .alt x (insertAlt a y)
+  | b =>
+    if a == b then b
+    else
+      match tryMergeAltBytes a b with
+      | some m => m
+      | none => .alt a b
+
+/-- Smart constructor for alternation (flattens nested `.alt`, merges `ByteSet`s,
+    and eliminates `.bot` and duplicate branches across nested trees). -/
 def mkAlt : Regex → Regex → Regex
   | .bot, r => r
   | r, .bot => r
-  | .bytes s1, .bytes s2 => mkBytes (s1.union s2)
   | .alt a b, c => mkAlt a (mkAlt b c)
-  | a, b => if a == b then a else .alt a b
+  | a, b => insertAlt a b
 
 /-- Smart constructor for Kleene star. -/
 def mkStar : Regex → Regex
@@ -74,14 +96,39 @@ def mkStar : Regex → Regex
   | .star r => .star r
   | r => .star r
 
-/-- Smart constructor for intersection. -/
+/-- Try merging two `.bytes` regexes under intersection. -/
+def tryMergeInterBytes : Regex → Regex → Option Regex
+  | .bytes s1, .bytes s2 => some (mkBytes (s1.inter s2))
+  | _, _ => none
+
+/-- Insert a non-`.inter`, non-`.bot` conjunct `a` into a right-associated `.inter` chain `b`,
+    merging `.bytes` leaves, short-circuiting `.bot`, and deduplicating identical conjuncts. -/
+def insertInter (a : Regex) : Regex → Regex
+  | .bot => .bot
+  | .inter x y =>
+    if a == x then .inter x y
+    else
+      match tryMergeInterBytes a x with
+      | some m => if m == .bot then .bot else .inter m y
+      | none =>
+        let rest := insertInter a y
+        if rest == .bot then .bot else .inter x rest
+  | b =>
+    if a == b then b
+    else
+      match tryMergeInterBytes a b with
+      | some m => m
+      | none => .inter a b
+
+/-- Smart constructor for intersection (flattens nested `.inter`, merges `ByteSet`s,
+    eliminates `.compl .bot` and duplicate conjuncts across nested trees). -/
 def mkInter : Regex → Regex → Regex
   | .bot, _ => .bot
   | _, .bot => .bot
-  | .bytes s1, .bytes s2 => mkBytes (s1.inter s2)
   | .compl .bot, r => r
   | r, .compl .bot => r
-  | a, b => if a == b then a else .inter a b
+  | .inter a b, c => mkInter a (mkInter b c)
+  | a, b => insertInter a b
 
 /-- Smart constructor for complement. -/
 def mkCompl : Regex → Regex

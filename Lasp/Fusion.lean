@@ -1,3 +1,4 @@
+import Std.Data.HashSet
 import Lasp.Action
 import Lasp.Ctx
 import Lasp.DGNF
@@ -123,29 +124,48 @@ private def canExtend (r : Regex) : Bool :=
       | none => false
 
 /--
-Returns `true` iff some string matched by `rAcc` is a proper prefix of a string
-matched by `rOther` (or, when `allowEqual = true`, also an equal-length match).
+Shared `Std.HashSet` + array-cursor BFS engine for prefix-conflict analysis over `(rAcc, rOther)`:
+- When `allowEqual = false`: returns `true` iff some string matched by `rAcc` is a
+  proper prefix of a string matched by `rOther`.
+- When `allowEqual = true`: returns `true` iff some string matched by `rAcc` is a
+  prefix of (or equal to) a string matched by `rOther`.
+
+`maxStates` is a conservative compile-time BFS budget: if the product automaton
+exceeds `maxStates` reachable derivative pairs, we return `true` (safely keeping
+`rOther` in the reject set rather than spending unbounded compile time).
 -/
-private def prefixConflictCore (rAcc rOther : Regex) (allowEqual : Bool) (maxStates : Nat := 1024) : Bool :=
-  if rAcc == .bot || rOther == .bot then false
-  else bfs maxStates [(rAcc, rOther)] [(rAcc, rOther)]
-where
-  bfs (budget : Nat) (queue : List (Regex × Regex)) (seen : List (Regex × Regex)) : Bool :=
-    match budget, queue with
-    | 0, _ => true -- conservative fallback if state budget exhausted
-    | _, [] => false
-    | b + 1, (rA, rO) :: qs =>
-      if rA == .bot || rO == .bot then
-        bfs b qs seen
-      else if rA.nullable && ((allowEqual && rO.nullable) || canExtend rO) then
-        true
-      else
-        let classes := Regex.charClassesMany [rA, rO]
-        let nexts := classes.filterMap fun cls =>
-          cls.firstByte.map fun b => (rA.deriv b, rO.deriv b)
-        let fresh := nexts.filter fun st =>
-          st.1 != .bot && st.2 != .bot && !seen.contains st
-        bfs b (qs ++ fresh) (fresh ++ seen)
+private def prefixConflictCore (rAcc rOther : Regex) (allowEqual : Bool) (maxStates : Nat := 1024) : Bool := Id.run do
+  if rAcc == .bot || rOther == .bot then
+    return false
+  let init := (rAcc, rOther)
+  let mut seen : Std.HashSet (Regex × Regex) := Std.HashSet.emptyWithCapacity 64
+  seen := seen.insert init
+  let mut queue : Array (Regex × Regex) := #[init]
+  let mut head : Nat := 0
+  let mut steps : Nat := 0
+  while head < queue.size do
+    if steps >= maxStates then
+      return true -- conservative fallback if state budget exhausted
+    let (rA, rO) := queue[head]!
+    head := head + 1
+    steps := steps + 1
+    if rA == .bot || rO == .bot then
+      continue
+    if rA.nullable then
+      if (allowEqual && rO.nullable) || canExtend rO then
+        return true
+    let classes := Regex.charClassesMany [rA, rO]
+    for cls in classes do
+      if let some b := cls.firstByte then
+        let nA := rA.deriv b
+        if nA != .bot then
+          let nO := rO.deriv b
+          if nO != .bot then
+            let st := (nA, nO)
+            if !seen.contains st then
+              seen := seen.insert st
+              queue := queue.push st
+  return false
 
 def hasPrefixConflict (rAcc rOther : Regex) (maxStates : Nat := 1024) : Bool :=
   prefixConflictCore rAcc rOther false maxStates
@@ -222,37 +242,107 @@ private def ruleBeatsActive (activePrio : Nat) (activeRaw : Regex)
   else
     hasPrefixConflict activeRaw otherRaw
 
-private def computeReject [DecidableEq Tok]
-    (canonRules : List (CanonRule arr S Tok Payload))
-    (skipRules : List PriorityRegex)
-    (skipRegex : Regex)
-    (prods : List (FusedProd ntSig loopSig arr S r))
-    (accToks : TokSet Tok) : Regex × List PriorityRegex :=
-  let nonAccRules := canonRules.filter fun cr =>
-    match ruleToken cr.action with
-    | some t => !accToks.contains t
-    | none => false
-  let activeSkips : List PriorityRegex :=
-    if skipRules.isEmpty && skipRegex != .bot then [⟨0, skipRegex⟩] else skipRules
-  let conflicting := nonAccRules.filter fun cr =>
-    prods.any (fun p => ruleBeatsActive p.priority p.rawRegex cr.priority cr.rawRegex) ||
-    activeSkips.any (fun sr => ruleBeatsActive sr.priority sr.regex cr.priority cr.rawRegex)
-  let legacyReject := conflicting.foldl (fun acc cr => Regex.mkAlt acc cr.regex) .bot
-  let rawRejects := conflicting.map fun cr => ⟨cr.priority, cr.rawRegex⟩
-  (legacyReject, rawRejects)
+/-- Compute the set of possible first bytes of a regex (for O(1) disjoint first-byte short-circuit). -/
+private def regexFirstBytes (r : Regex) : ByteSet := Id.run do
+  let mut acc := ByteSet.empty
+  for cls in Regex.charClasses r do
+    if let some b := cls.firstByte then
+      if r.deriv b != .bot then
+        acc := acc.union cls
+  return acc
+
+/-- Precomputed K×K token-pair conflict matrix for a `CanonicalLexer`, built once per
+    `Fusion.fuse` call. Since prefix-conflict distributes over union, each NT/loop
+    computes its exact reject set via O(|prods| × |tokenRules|) Bool array lookups! -/
+structure ConflictMatrix where
+  tokCount      : Nat
+  tokConflicts  : Array Bool
+  skipConflicts : Array Bool
 
 private def toSkipPriorityRules (lex : CanonicalLexer arr S Tok Payload) : List PriorityRegex :=
   lex.skipRules.map fun sr => ⟨sr.priority, sr.rawRegex⟩
 
-private def computeTrailingRejects (lex : CanonicalLexer arr S Tok Payload) : List PriorityRegex :=
+/-- Build the K×K raw-rule conflict matrix once per lexer (using O(1) first-byte
+    disjointness pre-filtering and `Std.HashSet` BFS only on overlapping first bytes). -/
+def buildConflictMatrix (lex : CanonicalLexer arr S Tok Payload) : ConflictMatrix := Id.run do
+  let tokArr := lex.tokenRules.toArray
+  let n := tokArr.size
+  let tokFB := tokArr.map fun r => regexFirstBytes r.rawRegex
+  let mut tokConflicts : Array Bool := Array.replicate (n * n) false
+  for i in [0 : n] do
+    if hi : i < tokArr.size then
+      let ri := tokArr[i]
+      let fbI := tokFB[i]!
+      for j in [0 : n] do
+        if hj : j < tokArr.size then
+          if i != j then
+            let fbJ := tokFB[j]!
+            -- Non-nullable rules with disjoint first bytes can never prefix-conflict or overlap
+            if !ByteSet.disjoint fbI fbJ then
+              let rj := tokArr[j]
+              if ruleBeatsActive ri.priority ri.rawRegex rj.priority rj.rawRegex then
+                tokConflicts := tokConflicts.set! (i * n + j) true
   let skipPRs := toSkipPriorityRules lex
-  let activeSkips :=
-    if skipPRs.isEmpty && lex.skipRegex != .bot then [⟨0, lex.skipRegex⟩] else skipPRs
-  if activeSkips.isEmpty then []
-  else
-    (lex.tokenRules.filter fun cr =>
-      activeSkips.any fun sr => ruleBeatsActive sr.priority sr.regex cr.priority cr.rawRegex).map
-      fun cr => ⟨cr.priority, cr.rawRegex⟩
+  let activeSkips : Array PriorityRegex :=
+    if skipPRs.isEmpty && lex.skipRegex != .bot then #[⟨0, lex.skipRegex⟩] else skipPRs.toArray
+  let skipFBs := activeSkips.map fun sr => regexFirstBytes sr.regex
+  let mut skipConflicts : Array Bool := Array.replicate n false
+  for j in [0 : n] do
+    if hj : j < tokArr.size then
+      let rj := tokArr[j]
+      let fbJ := tokFB[j]!
+      let mut hits := false
+      for sIdx in [0 : activeSkips.size] do
+        if !ByteSet.disjoint skipFBs[sIdx]! fbJ then
+          let sr := activeSkips[sIdx]!
+          if ruleBeatsActive sr.priority sr.regex rj.priority rj.rawRegex then
+            hits := true
+            break
+      if hits then
+        skipConflicts := skipConflicts.set! j true
+  return { tokCount := n, tokConflicts, skipConflicts }
+
+private def computeRejectFromMatrix [DecidableEq Tok]
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : ConflictMatrix)
+    (accToks : TokSet Tok) : Regex × List PriorityRegex := Id.run do
+  let n := tokArr.size
+  let mut accIdx : Array Nat := #[]
+  for i in [0 : n] do
+    if hi : i < tokArr.size then
+      match ruleToken tokArr[i].action with
+      | some t => if accToks.contains t then accIdx := accIdx.push i
+      | none => pure ()
+  let mut legacyReject : Regex := .bot
+  let mut rawRejects : Array PriorityRegex := #[]
+  for j in [0 : n] do
+    if hj : j < tokArr.size then
+      let cr := tokArr[j]
+      let isNonAcc : Bool := match ruleToken cr.action with
+        | some t => !accToks.contains t
+        | none => false
+      if isNonAcc then
+        let mut conflicts := cm.skipConflicts[j]!
+        if !conflicts then
+          for i in accIdx do
+            if cm.tokConflicts[i * n + j]! then
+              conflicts := true
+              break
+        if conflicts then
+          legacyReject := Regex.mkAlt legacyReject cr.regex
+          rawRejects := rawRejects.push ⟨cr.priority, cr.rawRegex⟩
+  return (legacyReject, rawRejects.toList)
+
+private def computeTrailingRejectsFromMatrix
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : ConflictMatrix) : List PriorityRegex := Id.run do
+  let mut out : Array PriorityRegex := #[]
+  for j in [0 : tokArr.size] do
+    if hj : j < tokArr.size then
+      if cm.skipConflicts[j]! then
+        let cr := tokArr[j]
+        out := out.push ⟨cr.priority, cr.rawRegex⟩
+  return out.toList
 
 private def expectedItems [TokenName Tok]
     (lbl : Option String) (accToks : TokSet Tok) (hasEps : Bool) : List ErrorItem :=
@@ -264,6 +354,9 @@ private def expectedItems [TokenName Tok]
 
 def fuseNTs [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     (nextErrId : Nat) :
     {sig : List Type} →
     HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig →
@@ -271,8 +364,7 @@ def fuseNTs [DecidableEq Tok] [TokenName Tok]
   | [], .nil => (.nil, #[], nextErrId)
   | _ :: _, .cons d ds =>
     let (prods, accToks) := fuseTerms lex.tokenRules d.terms
-    let skipPRs := toSkipPriorityRules lex
-    let (reject, rejectRules) := computeReject lex.tokenRules skipPRs lex.skipRegex prods accToks
+    let (reject, rejectRules) := computeRejectFromMatrix tokArr cm accToks
     let errItems := expectedItems d.label accToks d.eps.isSome
     let fnt : FusedNT ntSig loopSig arr S _ :=
       { errorId := nextErrId
@@ -283,11 +375,14 @@ def fuseNTs [DecidableEq Tok] [TokenName Tok]
         eps := d.eps
         skipRules := skipPRs
         rejectRules := rejectRules }
-    let (restF, restErrs, finalId) := fuseNTs lex (nextErrId + 1) ds
+    let (restF, restErrs, finalId) := fuseNTs lex tokArr cm skipPRs (nextErrId + 1) ds
     (.cons fnt restF, #[errItems] ++ restErrs, finalId)
 
 def fuseLoops [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     (nextErrId : Nat) :
     {sig : List Type} →
     HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig →
@@ -295,8 +390,7 @@ def fuseLoops [DecidableEq Tok] [TokenName Tok]
   | [], .nil => (.nil, #[], nextErrId)
   | _ :: _, .cons d ds =>
     let (prods, accToks) := fuseTerms lex.tokenRules d.terms
-    let skipPRs := toSkipPriorityRules lex
-    let (reject, rejectRules) := computeReject lex.tokenRules skipPRs lex.skipRegex prods accToks
+    let (reject, rejectRules) := computeRejectFromMatrix tokArr cm accToks
     let errItems := expectedItems d.label accToks true
     let floop : FusedLoop ntSig loopSig arr S _ :=
       { errorId := nextErrId
@@ -308,7 +402,7 @@ def fuseLoops [DecidableEq Tok] [TokenName Tok]
         reject := reject
         skipRules := skipPRs
         rejectRules := rejectRules }
-    let (restF, restErrs, finalId) := fuseLoops lex (nextErrId + 1) ds
+    let (restF, restErrs, finalId) := fuseLoops lex tokArr cm skipPRs (nextErrId + 1) ds
     (.cons floop restF, #[errItems] ++ restErrs, finalId)
 
 /-- Fuse a `CanonicalLexer` and a closed `DGNF` grammar into a token-free `FusedGrammar`. -/
@@ -316,8 +410,11 @@ def fuse [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
     (g : DGNF arr Tok Payload α) :
     FusedGrammar arr S α :=
-  let (fnts, ntErrs, midId) := fuseNTs lex 0 g.nts
-  let (floops, loopErrs, _) := fuseLoops lex midId g.loops
+  let tokArr := lex.tokenRules.toArray
+  let cm := buildConflictMatrix lex
+  let skipPRs := toSkipPriorityRules lex
+  let (fnts, ntErrs, midId) := fuseNTs lex tokArr cm skipPRs 0 g.nts
+  let (floops, loopErrs, _) := fuseLoops lex tokArr cm skipPRs midId g.loops
   { ntSig := g.ntSig
     loopSig := g.loopSig
     start := g.start
@@ -326,9 +423,9 @@ def fuse [DecidableEq Tok] [TokenName Tok]
     nts := fnts
     loops := floops
     errorTable := ntErrs ++ loopErrs
-    skipRules := toSkipPriorityRules lex
+    skipRules := skipPRs
     rawSkipRegex := lex.rawSkipRegex
-    trailingRejectRules := computeTrailingRejects lex }
+    trailingRejectRules := computeTrailingRejectsFromMatrix tokArr cm }
 
 private def countFusedNTs {ntSig loopSig : List Type} :
     {sig : List Type} → HList (FusedNT ntSig loopSig arr S) sig → Nat × Nat

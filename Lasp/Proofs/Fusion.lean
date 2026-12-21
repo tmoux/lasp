@@ -237,31 +237,37 @@ def MatchesFusedWithTrail (fg : FusedGrammar arr S α) (bs : List UInt8) : Prop 
 
 private theorem lookup_fuseNTs_eq [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : Fusion.ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     {ntSig loopSig : List Type}
     (nextErrId : Nat) :
     {sig : List Type} → {r : Type} → (nid : Idx sig r) →
     (nts : HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig) →
-    ∃ eid rej skipRs rejRs,
-      HList.lookup nid (Fusion.fuseNTs lex nextErrId nts).1 =
+    ∃ eid rej rejRs,
+      HList.lookup nid (Fusion.fuseNTs lex tokArr cm skipPRs nextErrId nts).1 =
         { errorId := eid
           prods := (Fusion.fuseTerms lex.tokenRules (HList.lookup nid nts).terms).1
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
           reject := rej
           eps := (HList.lookup nid nts).eps
-          skipRules := skipRs
+          skipRules := skipPRs
           rejectRules := rejRs }
-  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, _, rfl⟩
-  | _ :: _, _, .there i, .cons _ ds => lookup_fuseNTs_eq lex (nextErrId + 1) i ds
+  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, rfl⟩
+  | _ :: _, _, .there i, .cons _ ds => lookup_fuseNTs_eq lex tokArr cm skipPRs (nextErrId + 1) i ds
 
 private theorem lookup_fuseLoops_eq [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : Fusion.ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     {ntSig loopSig : List Type}
     (nextErrId : Nat) :
     {sig : List Type} → {acc : Type} → (lid : Idx sig acc) →
     (loops : HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig) →
-    ∃ eid rej skipRs rejRs,
-      HList.lookup lid (Fusion.fuseLoops lex nextErrId loops).1 =
+    ∃ eid rej rejRs,
+      HList.lookup lid (Fusion.fuseLoops lex tokArr cm skipPRs nextErrId loops).1 =
         { errorId := eid
           elem := (HList.lookup lid loops).elem
           step := (HList.lookup lid loops).step
@@ -269,10 +275,10 @@ private theorem lookup_fuseLoops_eq [DecidableEq Tok] [TokenName Tok]
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
           reject := rej
-          skipRules := skipRs
+          skipRules := skipPRs
           rejectRules := rejRs }
-  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, _, rfl⟩
-  | _ :: _, _, .there i, .cons _ ds => lookup_fuseLoops_eq lex (nextErrId + 1) i ds
+  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, rfl⟩
+  | _ :: _, _, .there i, .cons _ ds => lookup_fuseLoops_eq lex tokArr cm skipPRs (nextErrId + 1) i ds
 
 private theorem lookup_fuse_nt [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload) (g : DGNF arr Tok Payload α)
@@ -286,8 +292,10 @@ private theorem lookup_fuse_nt [DecidableEq Tok] [TokenName Tok]
           reject := rej
           eps := (HList.lookup nid g.nts).eps
           skipRules := skipRs
-          rejectRules := rejRs } :=
-  lookup_fuseNTs_eq lex 0 nid g.nts
+          rejectRules := rejRs } := by
+  rcases lookup_fuseNTs_eq lex lex.tokenRules.toArray (Fusion.buildConflictMatrix lex)
+    (lex.skipRules.map fun sr => ⟨sr.priority, sr.rawRegex⟩) 0 nid g.nts with ⟨eid, rej, rejRs, h⟩
+  exact ⟨eid, rej, _, rejRs, h⟩
 
 private theorem lookup_fuse_loop [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload) (g : DGNF arr Tok Payload α)
@@ -302,8 +310,13 @@ private theorem lookup_fuse_loop [DecidableEq Tok] [TokenName Tok]
           hSkipNonNull := lex.hSkipNonNull
           reject := rej
           skipRules := skipRs
-          rejectRules := rejRs } :=
-  lookup_fuseLoops_eq lex (Fusion.fuseNTs lex 0 g.nts).2.2 lid g.loops
+          rejectRules := rejRs } := by
+  let tokArr := lex.tokenRules.toArray
+  let cm := Fusion.buildConflictMatrix lex
+  let skipPRs : List PriorityRegex := lex.skipRules.map fun sr => ⟨sr.priority, sr.rawRegex⟩
+  rcases lookup_fuseLoops_eq lex tokArr cm skipPRs
+    (Fusion.fuseNTs lex tokArr cm skipPRs 0 g.nts).2.2 lid g.loops with ⟨eid, rej, rejRs, h⟩
+  exact ⟨eid, rej, skipPRs, rejRs, h⟩
 
 private theorem eqRec_symm_eqRec {P : Type → Type 1} {a b : Type} (h : a = b) (x : P a) :
     (h.symm ▸ (h ▸ x)) = x := by
@@ -778,6 +791,47 @@ theorem lexMatchesTok_priority_iff
     have hCr : lex.allRules[i]'hi ∈ lex.tokenRules :=
       (hTokMem _).mpr ⟨hMemAll, by simp [hTok]⟩
     exact ⟨lex.allRules[i]'hi, hCr, hTok, hReg⟩
+
+/-- Denotational strict prefix-conflict relation: some string matched by `r1` is a proper
+    prefix of some string matched by `r2`. -/
+def DenotPrefixConflict (r1 r2 : Regex) : Prop :=
+  ∃ u v : List UInt8, v ≠ [] ∧ r1.Matches u ∧ r2.Matches (u ++ v)
+
+/-- Denotational weak prefix-or-overlap relation: some string matched by `r1` is a prefix
+    (possibly equal) of some string matched by `r2`. -/
+def DenotPrefixOrOverlap (r1 r2 : Regex) : Prop :=
+  ∃ u v : List UInt8, r1.Matches u ∧ r2.Matches (u ++ v)
+
+/-- **Distributivity of Prefix-Conflict over Union**: justifies precomputing the `K × K`
+    pairwise token conflict matrix once per lexer instead of running BFS on unioned `rAcc`. -/
+theorem denotPrefixConflict_mkAlt_left (r1 r2 rOther : Regex) :
+    DenotPrefixConflict (Regex.mkAlt r1 r2) rOther ↔
+      DenotPrefixConflict r1 rOther ∨ DenotPrefixConflict r2 rOther := by
+  unfold DenotPrefixConflict
+  constructor
+  · rintro ⟨u, v, hv, h12, hO⟩
+    rw [Regex.matches_mkAlt] at h12
+    rcases h12 with h1 | h2
+    · exact Or.inl ⟨u, v, hv, h1, hO⟩
+    · exact Or.inr ⟨u, v, hv, h2, hO⟩
+  · rintro (⟨u, v, hv, h1, hO⟩ | ⟨u, v, hv, h2, hO⟩)
+    · exact ⟨u, v, hv, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inl h1), hO⟩
+    · exact ⟨u, v, hv, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inr h2), hO⟩
+
+/-- **Distributivity of Weak Prefix/Overlap over Union**. -/
+theorem denotPrefixOrOverlap_mkAlt_left (r1 r2 rOther : Regex) :
+    DenotPrefixOrOverlap (Regex.mkAlt r1 r2) rOther ↔
+      DenotPrefixOrOverlap r1 rOther ∨ DenotPrefixOrOverlap r2 rOther := by
+  unfold DenotPrefixOrOverlap
+  constructor
+  · rintro ⟨u, v, h12, hO⟩
+    rw [Regex.matches_mkAlt] at h12
+    rcases h12 with h1 | h2
+    · exact Or.inl ⟨u, v, h1, hO⟩
+    · exact Or.inr ⟨u, v, h2, hO⟩
+  · rintro (⟨u, v, h1, hO⟩ | ⟨u, v, h2, hO⟩)
+    · exact ⟨u, v, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inl h1), hO⟩
+    · exact ⟨u, v, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inr h2), hO⟩
 
 end FusionSemantics
 end Lasp
