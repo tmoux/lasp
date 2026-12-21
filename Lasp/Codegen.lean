@@ -882,6 +882,19 @@ private def renderLiteralChecks (cs : List UInt8) (curP : String) (failExpr : St
     s!"{indent}  else {failExpr}\n" ++
     s!"{indent}else {failExpr}\n"
 
+private def actUsesVal : ActExpr → Bool
+  | .unit => false
+  | .const _ _ => false
+  | .raw _ uses _ _ => uses
+  | _ => true
+
+private def seqNeedsVal (retUnit : Bool) : List PlanStep → Bool
+  | [] => !retUnit
+  | .map e :: rest =>
+    if !seqNeedsVal retUnit rest then false else actUsesVal e
+  | .consNT _ :: rest => seqNeedsVal retUnit rest
+  | .callLoop _ :: _ => true
+
 /-- Render executing a `List PlanStep` starting from `(valVar, posVar)` and returning
     either a packed unboxed `UInt64` (when `retUnit = true`) or `Lasp.Runtime.ParseRes <retTy>`. -/
 private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB : ByteSet)
@@ -893,12 +906,16 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
     else s!"{indent}Lasp.Runtime.ParseRes.ok {posVar} {valVar}\n"
   | step :: rest =>
     let k := stepCounter
+    let needNext := seqNeedsVal retUnit rest
     match step with
     | .map e =>
-      let nextVal := s!"v_{k}"
-      let rhs := e.applySrc valVar
-      s!"{indent}let {nextVal} := {rhs}\n" ++
-      renderSeqSteps plan ntTys skipFB rest nextVal posVar retUnit indent (k + 1)
+      if !needNext then
+        renderSeqSteps plan ntTys skipFB rest "()" posVar retUnit indent (k + 1)
+      else
+        let nextVal := s!"v_{k}"
+        let rhs := e.applySrc valVar
+        s!"{indent}let {nextVal} := {rhs}\n" ++
+        renderSeqSteps plan ntTys skipFB rest nextVal posVar retUnit indent (k + 1)
     | .consNT nid =>
       let subUnit := ntTys[nid]! == .unit
       let subErrId := plan.nts[nid]!.errorId
@@ -913,9 +930,10 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
           else s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
         skipLine ++
         renderLiteralChecks cs curP failExpr s!"lit_{k}" 0 indent fun endP ind' =>
+          let bindVal := if needNext then s!"{ind'}let {nextVal} := ({valVar}, ())\n" else ""
           s!"{ind'}let {nextPos} := {endP}\n" ++
-          s!"{ind'}let {nextVal} := ({valVar}, ())\n" ++
-          renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit ind' (k + 1)
+          bindVal ++
+          renderSeqSteps plan ntTys skipFB rest (if needNext then nextVal else "()") nextPos retUnit ind' (k + 1)
       | none =>
         match intLeafInfo plan ntTys skipFB nid with
         | some needsSkip =>
@@ -924,14 +942,15 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
           let failExpr :=
             if retUnit then s!"Lasp.Runtime.packUnitErr ({subErrId} : UInt32) {curP}"
             else s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
-          let subX := s!"x_{k}"
+          let subX := if needNext then s!"x_{k}" else "_"
+          let bindVal := if needNext then s!"{indent}      let {nextVal} := ({valVar}, {subX})\n" else ""
           skipLine ++
           s!"{indent}if h_{k} : {curP} < len then\n" ++
           s!"{indent}  let b_{k} := Lasp.Runtime.getByte bs len hlen {curP} h_{k}\n" ++
           s!"{indent}  if (48 : UInt8) <= b_{k} && b_{k} <= (57 : UInt8) then\n" ++
           s!"{indent}    Lasp.Runtime.scanParseUIntInline bs len hlen {curP} ({curP} + 1) b_{k} fun {nextPos} {subX} =>\n" ++
-          s!"{indent}      let {nextVal} := ({valVar}, {subX})\n" ++
-          renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "      ") (k + 1) ++
+          bindVal ++
+          renderSeqSteps plan ntTys skipFB rest (if needNext then nextVal else "()") nextPos retUnit (indent ++ "      ") (k + 1) ++
           s!"{indent}  else {failExpr}\n" ++
           s!"{indent}else {failExpr}\n"
         | none =>
@@ -940,31 +959,33 @@ private def renderSeqSteps (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
             let errProp :=
               if retUnit then resVar
               else s!"Lasp.Runtime.ParseRes.mkErr (Lasp.Runtime.unpackUnitErrId {resVar}) (Lasp.Runtime.unpackUnitErrPos {resVar})"
+            let bindVal := if needNext then s!"{indent}let {nextVal} := ({valVar}, ())\n" else ""
             s!"{indent}let {resVar} := nt_{nid} bs len hlen {posVar}\n" ++
             s!"{indent}if Lasp.Runtime.isUnitErr {resVar} then {errProp} else\n" ++
             s!"{indent}let {nextPos} := {resVar}.toUSize\n" ++
-            s!"{indent}let {nextVal} := ({valVar}, ())\n" ++
-            renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit indent (k + 1)
+            bindVal ++
+            renderSeqSteps plan ntTys skipFB rest (if needNext then nextVal else "()") nextPos retUnit indent (k + 1)
           else
-            let subX := s!"x_{k}"
+            let subX := if needNext then s!"x_{k}" else "_"
+            let bindVal := if needNext then s!"{indent}  let {nextVal} := ({valVar}, {subX})\n" else ""
             let errProp :=
               if retUnit then "Lasp.Runtime.packUnitErr eid epos"
               else "Lasp.Runtime.ParseRes.mkErr eid epos"
             s!"{indent}match nt_{nid} bs len hlen {posVar} with\n" ++
             s!"{indent}| Lasp.Runtime.ParseRes.err eid epos => {errProp}\n" ++
             s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {subX} =>\n" ++
-            s!"{indent}  let {nextVal} := ({valVar}, {subX})\n" ++
-            renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
+            bindVal ++
+            renderSeqSteps plan ntTys skipFB rest (if needNext then nextVal else "()") nextPos retUnit (indent ++ "  ") (k + 1)
     | .callLoop lid =>
       let nextPos := s!"p_{k}"
-      let nextVal := s!"v_{k}"
+      let nextVal := if needNext then s!"v_{k}" else "_"
       let errProp :=
         if retUnit then "Lasp.Runtime.packUnitErr eid epos"
         else "Lasp.Runtime.ParseRes.mkErr eid epos"
       s!"{indent}match loop_{lid} bs len hlen {posVar} {valVar} with\n" ++
       s!"{indent}| Lasp.Runtime.ParseRes.err eid epos => {errProp}\n" ++
       s!"{indent}| Lasp.Runtime.ParseRes.ok {nextPos} {nextVal} =>\n" ++
-      renderSeqSteps plan ntTys skipFB rest nextVal nextPos retUnit (indent ++ "  ") (k + 1)
+      renderSeqSteps plan ntTys skipFB rest (if needNext then nextVal else "()") nextPos retUnit (indent ++ "  ") (k + 1)
 
 /-- Render a single known production/skip/eps action for an NT directly (used for inlining).
     When `preValVar = some v`, skips re-computing `payload` (used for fused single-pass int parsing). -/
@@ -991,9 +1012,12 @@ private def renderNTAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
       | some v =>
         renderSeqSteps plan ntTys skipFB prod.seq v endVar retUnit indent
       | none =>
-        let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
-        s!"{indent}let tokVal := {plExpr}\n" ++
-        renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit indent
+        if seqNeedsVal retUnit prod.seq then
+          let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
+          s!"{indent}let tokVal := {plExpr}\n" ++
+          renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit indent
+        else
+          renderSeqSteps plan ntTys skipFB prod.seq "()" endVar retUnit indent
     | none => s!"{indent}{ntFail}\n"
   | _ =>
     match nt.eps with
@@ -1022,9 +1046,13 @@ private def renderNTFinish (plan : CompiledPlan) (ntTys : Array TyDesc) (skipFB 
     let mut i := 0
     for prod in nt.prods do
       let code := i + 3
-      let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
-      let body := renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit (indent ++ "  ")
-      acc := acc ++ s!"{indent}| {code} =>\n{indent}  let tokVal := {plExpr}\n{body}"
+      if seqNeedsVal retUnit prod.seq then
+        let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
+        let body := renderSeqSteps plan ntTys skipFB prod.seq "tokVal" endVar retUnit (indent ++ "  ")
+        acc := acc ++ s!"{indent}| {code} =>\n{indent}  let tokVal := {plExpr}\n{body}"
+      else
+        let body := renderSeqSteps plan ntTys skipFB prod.seq "()" endVar retUnit (indent ++ "  ")
+        acc := acc ++ s!"{indent}| {code} =>\n{body}"
       i := i + 1
     return acc
   s!"{indent}match {kindVar} with\n" ++
@@ -1037,6 +1065,7 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
     (l : PlanLoop) (elemTy : TyDesc) (hasInlineSkip : Bool)
     (kind : Option AcceptKind) (startVar endVar : String) (indent : String)
     (preValVar : Option String := none) : String :=
+  let dropElem := !(actUsesVal l.step)
   let rec emitLoopSeq (steps : List PlanStep) (vVar pVar : String) (ind : String) (k : Nat) : String :=
     match steps with
     | [] =>
@@ -1047,10 +1076,14 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
       let nextAcc := l.step.applySrc s!"(acc, {elemArg})"
       s!"{ind}loop_{l.loopIdx} bs len hlen {pVar} ({nextAcc})\n"
     | step :: rest =>
+      let needNext := seqNeedsVal dropElem rest
       match step with
       | .map e =>
-        s!"{ind}let v_{k} := {e.applySrc vVar}\n" ++
-        emitLoopSeq rest s!"v_{k}" pVar ind (k + 1)
+        if !needNext then
+          emitLoopSeq rest "()" pVar ind (k + 1)
+        else
+          s!"{ind}let v_{k} := {e.applySrc vVar}\n" ++
+          emitLoopSeq rest s!"v_{k}" pVar ind (k + 1)
       | .consNT nid =>
         let subErrId := plan.nts[nid]!.errorId
         match literalLeafInfo plan ntTys skipFB nid with
@@ -1060,43 +1093,50 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
           let failExpr := s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
           skipLine ++
           renderLiteralChecks cs curP failExpr s!"llit_{k}" 0 ind fun endP ind' =>
+            let bindVal := if needNext then s!"{ind'}let v_{k} := ({vVar}, ())\n" else ""
             s!"{ind'}let p_{k} := {endP}\n" ++
-            s!"{ind'}let v_{k} := ({vVar}, ())\n" ++
-            emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind' (k + 1)
+            bindVal ++
+            emitLoopSeq rest (if needNext then s!"v_{k}" else "()") s!"p_{k}" ind' (k + 1)
         | none =>
           match intLeafInfo plan ntTys skipFB nid with
           | some needsSkip =>
             let skipLine := if needsSkip then s!"{ind}let p_{k}_s := skipWs bs len hlen {pVar}\n" else ""
             let curP := if needsSkip then s!"p_{k}_s" else pVar
             let failExpr := s!"Lasp.Runtime.ParseRes.mkErr ({subErrId} : UInt32) {curP}"
+            let subX := if needNext then s!"x_{k}" else "_"
+            let bindVal := if needNext then s!"{ind}      let v_{k} := ({vVar}, {subX})\n" else ""
             skipLine ++
             s!"{ind}if h_{k} : {curP} < len then\n" ++
             s!"{ind}  let b_{k} := Lasp.Runtime.getByte bs len hlen {curP} h_{k}\n" ++
             s!"{ind}  if (48 : UInt8) <= b_{k} && b_{k} <= (57 : UInt8) then\n" ++
-            s!"{ind}    Lasp.Runtime.scanParseUIntInline bs len hlen {curP} ({curP} + 1) b_{k} fun p_{k} x_{k} =>\n" ++
-            s!"{ind}      let v_{k} := ({vVar}, x_{k})\n" ++
-            emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "      ") (k + 1) ++
+            s!"{ind}    Lasp.Runtime.scanParseUIntInline bs len hlen {curP} ({curP} + 1) b_{k} fun p_{k} {subX} =>\n" ++
+            bindVal ++
+            emitLoopSeq rest (if needNext then s!"v_{k}" else "()") s!"p_{k}" (ind ++ "      ") (k + 1) ++
             s!"{ind}  else {failExpr}\n" ++
             s!"{ind}else {failExpr}\n"
           | none =>
             let subUnit := ntTys[nid]! == .unit
             if subUnit then
+              let bindVal := if needNext then s!"{ind}let v_{k} := ({vVar}, ())\n" else ""
               s!"{ind}let r_{k} := nt_{nid} bs len hlen {pVar}\n" ++
               s!"{ind}if Lasp.Runtime.isUnitErr r_{k} then Lasp.Runtime.ParseRes.mkErr (Lasp.Runtime.unpackUnitErrId r_{k}) (Lasp.Runtime.unpackUnitErrPos r_{k}) else\n" ++
               s!"{ind}let p_{k} := r_{k}.toUSize\n" ++
-              s!"{ind}let v_{k} := ({vVar}, ())\n" ++
-              emitLoopSeq rest s!"v_{k}" s!"p_{k}" ind (k + 1)
+              bindVal ++
+              emitLoopSeq rest (if needNext then s!"v_{k}" else "()") s!"p_{k}" ind (k + 1)
             else
+              let subX := if needNext then s!"x_{k}" else "_"
+              let bindVal := if needNext then s!"{ind}  let v_{k} := ({vVar}, {subX})\n" else ""
               s!"{ind}match nt_{nid} bs len hlen {pVar} with\n" ++
               s!"{ind}| Lasp.Runtime.ParseRes.err eid epos => Lasp.Runtime.ParseRes.mkErr eid epos\n" ++
-              s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} x_{k} =>\n" ++
-              s!"{ind}  let v_{k} := ({vVar}, x_{k})\n" ++
-              emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
+              s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} {subX} =>\n" ++
+              bindVal ++
+              emitLoopSeq rest (if needNext then s!"v_{k}" else "()") s!"p_{k}" (ind ++ "  ") (k + 1)
       | .callLoop lid =>
+        let nextVal := if needNext then s!"v_{k}" else "_"
         s!"{ind}match loop_{lid} bs len hlen {pVar} {vVar} with\n" ++
         s!"{ind}| Lasp.Runtime.ParseRes.err eid epos => Lasp.Runtime.ParseRes.mkErr eid epos\n" ++
-        s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} v_{k} =>\n" ++
-        emitLoopSeq rest s!"v_{k}" s!"p_{k}" (ind ++ "  ") (k + 1)
+        s!"{ind}| Lasp.Runtime.ParseRes.ok p_{k} {nextVal} =>\n" ++
+        emitLoopSeq rest (if needNext then nextVal else "()") s!"p_{k}" (ind ++ "  ") (k + 1)
   match kind with
   | some .skip =>
     if hasInlineSkip then s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
@@ -1107,9 +1147,12 @@ private def renderLoopAction (plan : CompiledPlan) (ntTys : Array TyDesc) (skipF
       match preValVar with
       | some v => emitLoopSeq prod.seq v endVar indent 0
       | none =>
-        let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
-        s!"{indent}let tokVal := {plExpr}\n" ++
-        emitLoopSeq prod.seq "tokVal" endVar indent 0
+        if seqNeedsVal dropElem prod.seq then
+          let plExpr := renderPayloadExpr prod.payload prod.usesPayload startVar endVar
+          s!"{indent}let tokVal := {plExpr}\n" ++
+          emitLoopSeq prod.seq "tokVal" endVar indent 0
+        else
+          emitLoopSeq prod.seq "()" endVar indent 0
     | none => s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
   | _ => s!"{indent}Lasp.Runtime.ParseRes.ok {startVar} acc\n"
 
