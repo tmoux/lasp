@@ -237,56 +237,70 @@ def MatchesFusedWithTrail (fg : FusedGrammar arr S α) (bs : List UInt8) : Prop 
 
 private theorem lookup_fuseNTs_eq [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : Fusion.ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     {ntSig loopSig : List Type}
     (nextErrId : Nat) :
     {sig : List Type} → {r : Type} → (nid : Idx sig r) →
     (nts : HList (ClosedNTDef ntSig loopSig arr Tok Payload) sig) →
-    ∃ eid rej,
-      HList.lookup nid (Fusion.fuseNTs lex nextErrId nts).1 =
+    ∃ eid rej rejRs,
+      HList.lookup nid (Fusion.fuseNTs lex tokArr cm skipPRs nextErrId nts).1 =
         { errorId := eid
           prods := (Fusion.fuseTerms lex.tokenRules (HList.lookup nid nts).terms).1
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
           reject := rej
-          eps := (HList.lookup nid nts).eps }
-  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, rfl⟩
-  | _ :: _, _, .there i, .cons _ ds => lookup_fuseNTs_eq lex (nextErrId + 1) i ds
+          eps := (HList.lookup nid nts).eps
+          skipRules := skipPRs
+          rejectRules := rejRs }
+  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, rfl⟩
+  | _ :: _, _, .there i, .cons _ ds => lookup_fuseNTs_eq lex tokArr cm skipPRs (nextErrId + 1) i ds
 
 private theorem lookup_fuseLoops_eq [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload)
+    (tokArr : Array (CanonRule arr S Tok Payload))
+    (cm : Fusion.ConflictMatrix)
+    (skipPRs : List PriorityRegex)
     {ntSig loopSig : List Type}
     (nextErrId : Nat) :
     {sig : List Type} → {acc : Type} → (lid : Idx sig acc) →
     (loops : HList (ClosedLoopDef ntSig loopSig arr Tok Payload) sig) →
-    ∃ eid rej,
-      HList.lookup lid (Fusion.fuseLoops lex nextErrId loops).1 =
+    ∃ eid rej rejRs,
+      HList.lookup lid (Fusion.fuseLoops lex tokArr cm skipPRs nextErrId loops).1 =
         { errorId := eid
           elem := (HList.lookup lid loops).elem
           step := (HList.lookup lid loops).step
           prods := (Fusion.fuseTerms lex.tokenRules (HList.lookup lid loops).terms).1
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
-          reject := rej }
-  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, rfl⟩
-  | _ :: _, _, .there i, .cons _ ds => lookup_fuseLoops_eq lex (nextErrId + 1) i ds
+          reject := rej
+          skipRules := skipPRs
+          rejectRules := rejRs }
+  | _ :: _, _, .here, .cons _ _ => ⟨nextErrId, _, _, rfl⟩
+  | _ :: _, _, .there i, .cons _ ds => lookup_fuseLoops_eq lex tokArr cm skipPRs (nextErrId + 1) i ds
 
 private theorem lookup_fuse_nt [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload) (g : DGNF arr Tok Payload α)
     {r : Type} (nid : Idx (Fusion.fuse lex g).ntSig r) :
-    ∃ eid rej,
+    ∃ eid rej skipRs rejRs,
       HList.lookup nid (Fusion.fuse lex g).nts =
         { errorId := eid
           prods := (Fusion.fuseTerms lex.tokenRules (HList.lookup nid g.nts).terms).1
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
           reject := rej
-          eps := (HList.lookup nid g.nts).eps } :=
-  lookup_fuseNTs_eq lex 0 nid g.nts
+          eps := (HList.lookup nid g.nts).eps
+          skipRules := skipRs
+          rejectRules := rejRs } := by
+  rcases lookup_fuseNTs_eq lex lex.tokenRules.toArray (Fusion.buildConflictMatrix lex)
+    (lex.skipRules.map fun sr => ⟨sr.priority, sr.rawRegex⟩) 0 nid g.nts with ⟨eid, rej, rejRs, h⟩
+  exact ⟨eid, rej, _, rejRs, h⟩
 
 private theorem lookup_fuse_loop [DecidableEq Tok] [TokenName Tok]
     (lex : CanonicalLexer arr S Tok Payload) (g : DGNF arr Tok Payload α)
     {acc : Type} (lid : Idx (Fusion.fuse lex g).loopSig acc) :
-    ∃ eid rej,
+    ∃ eid rej skipRs rejRs,
       HList.lookup lid (Fusion.fuse lex g).loops =
         { errorId := eid
           elem := (HList.lookup lid g.loops).elem
@@ -294,8 +308,15 @@ private theorem lookup_fuse_loop [DecidableEq Tok] [TokenName Tok]
           prods := (Fusion.fuseTerms lex.tokenRules (HList.lookup lid g.loops).terms).1
           skip := lex.skipRegex
           hSkipNonNull := lex.hSkipNonNull
-          reject := rej } :=
-  lookup_fuseLoops_eq lex (Fusion.fuseNTs lex 0 g.nts).2.2 lid g.loops
+          reject := rej
+          skipRules := skipRs
+          rejectRules := rejRs } := by
+  let tokArr := lex.tokenRules.toArray
+  let cm := Fusion.buildConflictMatrix lex
+  let skipPRs : List PriorityRegex := lex.skipRules.map fun sr => ⟨sr.priority, sr.rawRegex⟩
+  rcases lookup_fuseLoops_eq lex tokArr cm skipPRs
+    (Fusion.fuseNTs lex tokArr cm skipPRs 0 g.nts).2.2 lid g.loops with ⟨eid, rej, rejRs, h⟩
+  exact ⟨eid, rej, skipPRs, rejRs, h⟩
 
 private theorem eqRec_symm_eqRec {P : Type → Type 1} {a b : Type} (h : a = b) (x : P a) :
     (h.symm ▸ (h ▸ x)) = x := by
@@ -310,8 +331,10 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     (h : Fusion.matchCanonRule expectedTok tailSeq cr = some fp) :
     Fusion.ruleToken cr.action = some expectedTok ∧
     fp.regex = cr.regex ∧
+    fp.rawRegex = cr.rawRegex ∧
+    fp.priority = cr.priority ∧
     ∃ (hTy : fp.valType = Payload expectedTok), (hTy ▸ fp.seq) = tailSeq := by
-  rcases cr with ⟨reg, act, hNN⟩
+  rcases cr with ⟨reg, act, hNN, prio, rawReg, hRawNN⟩
   cases act with
   | skip => simp [Fusion.matchCanonRule] at h
   | emitUnit t' hEq =>
@@ -320,7 +343,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
+      exact ⟨rfl, rfl, rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     · cases h
   | emitConst t' c =>
     simp only [Fusion.matchCanonRule] at h
@@ -328,7 +351,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
     · cases h
   | emitSlice t' hEq =>
     simp only [Fusion.matchCanonRule] at h
@@ -336,7 +359,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
+      exact ⟨rfl, rfl, rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     · cases h
   | emitWith t' f =>
     simp only [Fusion.matchCanonRule] at h
@@ -344,7 +367,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
     · cases h
   | emitWithSpan t' f =>
     simp only [Fusion.matchCanonRule] at h
@@ -352,7 +375,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
     · cases h
   | emitInt t' hEq =>
     simp only [Fusion.matchCanonRule] at h
@@ -360,7 +383,7 @@ private theorem matchCanonRule_some_iff [DecidableEq Tok]
     · rename_i ht
       injection h with hfp
       subst hfp; subst ht
-      exact ⟨rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
+      exact ⟨rfl, rfl, rfl, rfl, hEq.symm, eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     · cases h
 
 private theorem matchCanonRule_of_ruleToken [DecidableEq Tok]
@@ -371,35 +394,37 @@ private theorem matchCanonRule_of_ruleToken [DecidableEq Tok]
     (hTok : Fusion.ruleToken cr.action = some expectedTok) :
     ∃ fp, Fusion.matchCanonRule expectedTok tailSeq cr = some fp ∧
       fp.regex = cr.regex ∧
+      fp.rawRegex = cr.rawRegex ∧
+      fp.priority = cr.priority ∧
       ∃ (hTy : fp.valType = Payload expectedTok), (hTy ▸ fp.seq) = tailSeq := by
-  rcases cr with ⟨reg, act, hNN⟩
+  rcases cr with ⟨reg, act, hNN, prio, rawReg, hRawNN⟩
   cases act with
   | skip => simp [Fusion.ruleToken] at hTok
   | emitUnit t' hEq =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, Unit, .unit, hEq ▸ tailSeq⟩, ?_, rfl, hEq.symm,
+    refine ⟨⟨reg, hNN, Unit, .unit, hEq ▸ tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, hEq.symm,
       eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     simp [Fusion.matchCanonRule]
   | emitConst t' c =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, Payload t', .const c, tailSeq⟩, ?_, rfl, rfl, rfl⟩
+    refine ⟨⟨reg, hNN, Payload t', .const c, tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, rfl, rfl⟩
     simp [Fusion.matchCanonRule]
   | emitSlice t' hEq =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, S, .slice, hEq ▸ tailSeq⟩, ?_, rfl, hEq.symm,
+    refine ⟨⟨reg, hNN, S, .slice, hEq ▸ tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, hEq.symm,
       eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     simp [Fusion.matchCanonRule]
   | emitWith t' f =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, Payload t', .withFn f, tailSeq⟩, ?_, rfl, rfl, rfl⟩
+    refine ⟨⟨reg, hNN, Payload t', .withFn f, tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, rfl, rfl⟩
     simp [Fusion.matchCanonRule]
   | emitWithSpan t' f =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, Payload t', .withSpan f, tailSeq⟩, ?_, rfl, rfl, rfl⟩
+    refine ⟨⟨reg, hNN, Payload t', .withSpan f, tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, rfl, rfl⟩
     simp [Fusion.matchCanonRule]
   | emitInt t' hEq =>
     simp only [Fusion.ruleToken, Option.some.injEq] at hTok; subst hTok
-    refine ⟨⟨reg, hNN, Int, .int, hEq ▸ tailSeq⟩, ?_, rfl, hEq.symm,
+    refine ⟨⟨reg, hNN, Int, .int, hEq ▸ tailSeq, prio, rawReg, hRawNN⟩, ?_, rfl, rfl, rfl, hEq.symm,
       eqRec_symm_eqRec (P := fun T => NTSeq ntSig loopSig arr T r) hEq tailSeq⟩
     simp [Fusion.matchCanonRule]
 
@@ -412,12 +437,14 @@ private theorem mem_fuseTerms_mp [DecidableEq Tok]
     ∃ tp ∈ terms, ∃ cr ∈ canonRules,
       Fusion.ruleToken cr.action = some tp.tok ∧
       fp.regex = cr.regex ∧
+      fp.rawRegex = cr.rawRegex ∧
+      fp.priority = cr.priority ∧
       ∃ (hTy : fp.valType = Payload tp.tok), (hTy ▸ fp.seq) = tp.seq := by
   unfold Fusion.fuseTerms at hMem
   simp only [List.mem_flatMap, List.mem_filterMap] at hMem
   rcases hMem with ⟨tp, hTp, cr, hCr, hMatch⟩
-  rcases matchCanonRule_some_iff tp.tok tp.seq cr fp hMatch with ⟨hTok, hReg, hTy, hSeq⟩
-  exact ⟨tp, hTp, cr, hCr, hTok, hReg, hTy, hSeq⟩
+  rcases matchCanonRule_some_iff tp.tok tp.seq cr fp hMatch with ⟨hTok, hReg, hRaw, hPrio, hTy, hSeq⟩
+  exact ⟨tp, hTp, cr, hCr, hTok, hReg, hRaw, hPrio, hTy, hSeq⟩
 
 private theorem mem_fuseTerms_mpr [DecidableEq Tok]
     {ntSig loopSig : List Type} {r : Type}
@@ -429,9 +456,11 @@ private theorem mem_fuseTerms_mpr [DecidableEq Tok]
     (hTok : Fusion.ruleToken cr.action = some tp.tok) :
     ∃ fp ∈ (Fusion.fuseTerms canonRules terms).1,
       fp.regex = cr.regex ∧
+      fp.rawRegex = cr.rawRegex ∧
+      fp.priority = cr.priority ∧
       ∃ (hTy : fp.valType = Payload tp.tok), (hTy ▸ fp.seq) = tp.seq := by
-  rcases matchCanonRule_of_ruleToken tp.tok tp.seq cr hTok with ⟨fp, hMatch, hReg, hTy, hSeq⟩
-  refine ⟨fp, ?_, hReg, hTy, hSeq⟩
+  rcases matchCanonRule_of_ruleToken tp.tok tp.seq cr hTok with ⟨fp, hMatch, hReg, hRaw, hPrio, hTy, hSeq⟩
+  refine ⟨fp, ?_, hReg, hRaw, hPrio, hTy, hSeq⟩
   unfold Fusion.fuseTerms
   simp only [List.mem_flatMap, List.mem_filterMap]
   exact ⟨tp, hTp, cr, hCr, hMatch⟩
@@ -448,23 +477,23 @@ private theorem matchesFused_NT_to_dgnf [DecidableEq Tok] [TokenName Tok]
     MatchesFused_NT (Fusion.fuse lex g) nid bs →
     ∃ ts, LexMatches lex bs ts ∧ MatchesDGNF_NT g nid ts
   | _, nid, _, .skip hs hRest => by
-    rcases lookup_fuse_nt lex g nid with ⟨_, _, hNt⟩
+    rcases lookup_fuse_nt lex g nid with ⟨_, _, _, _, hNt⟩
     rw [hNt] at hs
     rcases matchesFused_NT_to_dgnf lex g hRest with ⟨ts, hLex, hDGNF⟩
     exact ⟨ts, by simpa using hLex.prependSkips (.cons hs .nil), hDGNF⟩
   | _, nid, _, .eps hEps => by
-    rcases lookup_fuse_nt lex g nid with ⟨_, _, hNt⟩
+    rcases lookup_fuse_nt lex g nid with ⟨_, _, _, _, hNt⟩
     rw [hNt] at hEps
     exact ⟨[], .nil .nil, .eps hEps⟩
   | _, nid, _, .prod (fp := fp) (b := b) (rest := rest) hMem hReg hSeq => by
-    rcases lookup_fuse_nt lex g nid with ⟨_, _, hNt⟩
+    rcases lookup_fuse_nt lex g nid with ⟨_, _, _, _, hNt⟩
     rw [hNt] at hMem
-    rcases mem_fuseTerms_mp hMem with ⟨tp, hTp, cr, hCr, hTok, hRegEq, hTy, hSeqEq⟩
+    rcases mem_fuseTerms_mp hMem with ⟨tp, hTp, cr, hCr, hTok, hRegEq, _, _, hTy, hSeqEq⟩
     rw [hRegEq] at hReg
     rcases matchesFused_Seq_to_dgnf lex g hSeq with ⟨ts, hLex, hDGNFSeq⟩
     have hDGNFSeq' : MatchesDGNF_Seq g tp.seq ts := by
       cases fp with
-      | mk rF hNN vt pl sq =>
+      | mk rF hNN vt pl sq pr rr hRNN =>
         dsimp only at hTy hSeqEq
         subst hTy
         simpa [hSeqEq] using hDGNFSeq
@@ -479,13 +508,13 @@ private theorem matchesFused_Loop_to_dgnf [DecidableEq Tok] [TokenName Tok]
     MatchesFused_Loop (Fusion.fuse lex g) lid bs →
     ∃ ts, LexMatches lex bs ts ∧ MatchesDGNF_Loop g lid ts
   | _, lid, _, .skip hs hRest => by
-    rcases lookup_fuse_loop lex g lid with ⟨_, _, hFl⟩
+    rcases lookup_fuse_loop lex g lid with ⟨_, _, _, _, hFl⟩
     rw [hFl] at hs
     rcases matchesFused_Loop_to_dgnf lex g hRest with ⟨ts, hLex, hDGNF⟩
     exact ⟨ts, by simpa using hLex.prependSkips (.cons hs .nil), hDGNF⟩
   | _, _, _, .nil => ⟨[], .nil .nil, .nil⟩
   | _, lid, _, .step (fp := fp) (b := b) (w1 := w1) (w2 := w2) hMem hReg hSeq hLoop => by
-    rcases lookup_fuse_loop lex g lid with ⟨_, _, hFl⟩
+    rcases lookup_fuse_loop lex g lid with ⟨_, _, _, _, hFl⟩
     rcases matchesFused_Seq_to_dgnf lex g hSeq with ⟨ts1, hLex1, hDGNFSeq⟩
     rcases matchesFused_Loop_to_dgnf lex g hLoop with ⟨ts2, hLex2, hDGNFLoop⟩
     -- Rewrite the loop definition so `fp.elem` becomes `(HList.lookup lid g.loops).elem` definitionally
@@ -493,11 +522,11 @@ private theorem matchesFused_Loop_to_dgnf [DecidableEq Tok] [TokenName Tok]
         LexMatchesTok lex tp.tok b ∧ MatchesDGNF_Seq g tp.seq ts1 := by
       generalize hL : HList.lookup lid (Fusion.fuse lex g).loops = fl at fp hMem hFl
       subst hFl
-      rcases mem_fuseTerms_mp hMem with ⟨tp, hTp, cr, hCr, hTok, hRegEq, hTy, hSeqEq⟩
+      rcases mem_fuseTerms_mp hMem with ⟨tp, hTp, cr, hCr, hTok, hRegEq, _, _, hTy, hSeqEq⟩
       rw [hRegEq] at hReg
       have hDGNFSeq' : MatchesDGNF_Seq g tp.seq ts1 := by
         cases fp with
-        | mk rF hNN vt pl sq =>
+        | mk rF hNN vt pl sq pr rr hRNN =>
           dsimp only at hTy hSeqEq
           subst hTy
           simpa [hSeqEq] using hDGNFSeq
@@ -539,7 +568,7 @@ private theorem matchesDGNF_NT_to_fused [DecidableEq Tok] [TokenName Tok]
   | _, nid, _, .eps (e := e) hEps, bs, hLex => by
     cases hLex with
     | nil hsk =>
-      rcases lookup_fuse_nt lex g nid with ⟨_, _, hNt⟩
+      rcases lookup_fuse_nt lex g nid with ⟨_, _, _, _, hNt⟩
       have hEps' : (HList.lookup nid (Fusion.fuse lex g).nts).eps = some e := by
         rw [hNt]; exact hEps
       exact ⟨[], bs, rfl, .eps hEps', hsk⟩
@@ -547,9 +576,9 @@ private theorem matchesDGNF_NT_to_fused [DecidableEq Tok] [TokenName Tok]
     cases hLex with
     | @cons sk0 tokBytes rest _ _ hsk0 hTok hRest =>
       rcases hTok with ⟨cr, hCr, hRuleTok, hReg⟩
-      rcases mem_fuseTerms_mpr hTp hCr hRuleTok with ⟨fp, hFpMem, hRegEq, hTy, hSeqEq⟩
+      rcases mem_fuseTerms_mpr hTp hCr hRuleTok with ⟨fp, hFpMem, hRegEq, _, _, hTy, hSeqEq⟩
       rcases matchesDGNF_Seq_to_fused lex g hSeq hRest with ⟨wRest, skTrail, hEqRest, hFusedSeq, hSkTrail⟩
-      rcases lookup_fuse_nt lex g nid with ⟨_, _, hNt⟩
+      rcases lookup_fuse_nt lex g nid with ⟨_, _, _, _, hNt⟩
       have hFpMem' : fp ∈ (HList.lookup nid (Fusion.fuse lex g).nts).prods := by
         rw [hNt]; exact hFpMem
       have hSkipEq : (HList.lookup nid (Fusion.fuse lex g).nts).skip = lex.skipRegex := by
@@ -557,7 +586,7 @@ private theorem matchesDGNF_NT_to_fused [DecidableEq Tok] [TokenName Tok]
       have hReg' : fp.regex.Matches tokBytes := by rw [hRegEq]; exact hReg
       have hFusedSeq' : MatchesFused_Seq (Fusion.fuse lex g) fp.seq wRest := by
         cases fp with
-        | mk rF hNN vt pl sq =>
+        | mk rF hNN vt pl sq pr rr hRNN =>
           dsimp only at hTy hSeqEq
           subst hTy
           simpa [hSeqEq] using hFusedSeq
@@ -584,14 +613,14 @@ private theorem matchesDGNF_Loop_to_fused [DecidableEq Tok] [TokenName Tok]
     cases hLexHead with
     | @cons sk0 tokBytes rest _ _ hsk0 hTok hRest =>
       rcases hTok with ⟨cr, hCr, hRuleTok, hReg⟩
-      rcases mem_fuseTerms_mpr hTp hCr hRuleTok with ⟨fp, hFpMem, hRegEq, hTy, hSeqEq⟩
+      rcases mem_fuseTerms_mpr hTp hCr hRuleTok with ⟨fp, hFpMem, hRegEq, _, _, hTy, hSeqEq⟩
       rcases matchesDGNF_Seq_to_fused lex g hSeq hRest with ⟨w1, sk1, hEq1, hFusedSeq1, hSk1⟩
       rcases matchesDGNF_Loop_to_fused lex g hLoop (hLexTail.prependSkips hSk1) with
         ⟨w2, sk2, hEq2, hFusedLoop2, hSk2⟩
-      rcases lookup_fuse_loop lex g lid with ⟨eid, rej, hFl⟩
+      rcases lookup_fuse_loop lex g lid with ⟨eid, rej, skipRs, rejRs, hFl⟩
       have hFusedSeq1' : MatchesFused_Seq (Fusion.fuse lex g) fp.seq w1 := by
         cases fp with
-        | mk rF hNN vt pl sq =>
+        | mk rF hNN vt pl sq pr rr hRNN =>
           dsimp only at hTy hSeqEq
           subst hTy
           simpa [hSeqEq] using hFusedSeq1
@@ -668,6 +697,141 @@ theorem fuse_sound [DecidableEq Tok] [TokenName Tok]
     simpa using hApp
   · rintro ⟨ts, hLex, hDGNF⟩
     exact matchesDGNF_NT_to_fused lex g hDGNF hLex
+
+-- ---------------------------------------------------------------------------
+-- 5. Option B Priority-Matching Soundness on Token & Fused Production Level
+-- ---------------------------------------------------------------------------
+
+private theorem canonLoop_tokenRules_sub_allRules
+    (idx : Nat) (seen skipAcc : Regex) (hSkipAcc : skipAcc.nullable = false)
+    (rawSkipAcc : Regex) (hRawSkipAcc : rawSkipAcc.nullable = false)
+    (skipRuleAcc tokAcc allAcc : List (CanonRule arr S Tok Payload))
+    (rules : List (LexRule arr S Tok Payload))
+    (lex : CanonicalLexer arr S Tok Payload)
+    (hInv : ∀ cr, cr ∈ tokAcc ↔ cr ∈ allAcc ∧ (Fusion.ruleToken cr.action).isSome = true)
+    (hOk : Lexer.canonLoop idx seen skipAcc hSkipAcc rawSkipAcc hRawSkipAcc skipRuleAcc tokAcc allAcc rules = .ok lex) :
+    ∀ cr, cr ∈ lex.tokenRules ↔ cr ∈ lex.allRules ∧ (Fusion.ruleToken cr.action).isSome = true := by
+  induction rules generalizing idx seen skipAcc hSkipAcc rawSkipAcc hRawSkipAcc skipRuleAcc tokAcc allAcc with
+  | nil =>
+    simp only [Lexer.canonLoop] at hOk
+    injection hOk with hLex
+    rw [← hLex]
+    intro cr
+    simpa [List.mem_reverse] using hInv cr
+  | cons rule rest ih =>
+    unfold Lexer.canonLoop at hOk
+    split at hOk
+    · contradiction
+    · dsimp only at hOk
+      split at hOk
+      · rename_i hAct
+        refine ih _ _ _ _ _ _ _ _ _ ?_ hOk
+        intro cr
+        simp only [List.mem_cons]
+        constructor
+        · intro hM
+          have ⟨hA, hT⟩ := (hInv cr).mp hM
+          exact ⟨Or.inr hA, hT⟩
+        · rintro ⟨rfl | hA, hT⟩
+          · simp [hAct, Fusion.ruleToken] at hT
+          · exact (hInv cr).mpr ⟨hA, hT⟩
+      · rename_i hNotSkip
+        refine ih _ _ _ _ _ _ _ _ _ ?_ hOk
+        intro cr
+        simp only [List.mem_cons]
+        constructor
+        · rintro (rfl | hM)
+          · refine ⟨Or.inl rfl, ?_⟩
+            cases hAct : rule.action with
+            | skip => exact absurd hAct (by intro hc; exact hNotSkip hc)
+            | emitUnit _ _ => rfl
+            | emitConst _ _ => rfl
+            | emitSlice _ _ => rfl
+            | emitWith _ _ => rfl
+            | emitWithSpan _ _ => rfl
+            | emitInt _ _ => rfl
+          · have ⟨hA, hT⟩ := (hInv cr).mp hM
+            exact ⟨Or.inr hA, hT⟩
+        · rintro ⟨rfl | hA, hT⟩
+          · exact Or.inl rfl
+          · exact Or.inr ((hInv cr).mpr ⟨hA, hT⟩)
+
+/--
+**Option B Token-Matching Equivalence (`lexMatchesTok_priority_iff`)**:
+Whenever `Lexer.canonicalize rules = .ok lex`, a byte slice `w` matches token `t` under
+`lex` (`LexMatchesTok lex t w`, defined via disjointified `cr.regex`) **if and only if**
+executable Option B `Lexer.priorityMatchList` over the raw rules selects some index `i`
+whose rule emits `t`.
+-/
+theorem lexMatchesTok_priority_iff
+    (rules : Lexer arr S Tok Payload)
+    (lex : CanonicalLexer arr S Tok Payload)
+    (hOk : Lexer.canonicalize rules = .ok lex)
+    (t : Tok) (w : List UInt8) :
+    LexMatchesTok lex t w ↔
+      ∃ (i : Nat) (hi : i < lex.allRules.length),
+        Lexer.priorityMatchList (lex.allRules.map (·.rawRegex)) w = some i ∧
+        Fusion.ruleToken (lex.allRules[i]'hi).action = some t := by
+  have hTokMem : ∀ cr, cr ∈ lex.tokenRules ↔ cr ∈ lex.allRules ∧ (Fusion.ruleToken cr.action).isSome = true := by
+    unfold Lexer.canonicalize at hOk
+    cases rules with
+    | nil => contradiction
+    | cons r rs =>
+      exact canonLoop_tokenRules_sub_allRules 0 .bot .bot rfl .bot rfl [] [] [] (r :: rs) lex
+        (fun _ => by simp) hOk
+  constructor
+  · rintro ⟨cr, hCr, hTok, hReg⟩
+    have hAll : cr ∈ lex.allRules := ((hTokMem cr).mp hCr).1
+    rcases List.getElem_of_mem hAll with ⟨i, hi, rfl⟩
+    have hPrio := (Lexer.canonicalize_priority_exact rules lex hOk i hi w).mp hReg
+    exact ⟨i, hi, hPrio, hTok⟩
+  · rintro ⟨i, hi, hPrio, hTok⟩
+    have hReg := (Lexer.canonicalize_priority_exact rules lex hOk i hi w).mpr hPrio
+    have hMemAll : lex.allRules[i]'hi ∈ lex.allRules := List.getElem_mem hi
+    have hCr : lex.allRules[i]'hi ∈ lex.tokenRules :=
+      (hTokMem _).mpr ⟨hMemAll, by simp [hTok]⟩
+    exact ⟨lex.allRules[i]'hi, hCr, hTok, hReg⟩
+
+/-- Denotational strict prefix-conflict relation: some string matched by `r1` is a proper
+    prefix of some string matched by `r2`. -/
+def DenotPrefixConflict (r1 r2 : Regex) : Prop :=
+  ∃ u v : List UInt8, v ≠ [] ∧ r1.Matches u ∧ r2.Matches (u ++ v)
+
+/-- Denotational weak prefix-or-overlap relation: some string matched by `r1` is a prefix
+    (possibly equal) of some string matched by `r2`. -/
+def DenotPrefixOrOverlap (r1 r2 : Regex) : Prop :=
+  ∃ u v : List UInt8, r1.Matches u ∧ r2.Matches (u ++ v)
+
+/-- **Distributivity of Prefix-Conflict over Union**: justifies precomputing the `K × K`
+    pairwise token conflict matrix once per lexer instead of running BFS on unioned `rAcc`. -/
+theorem denotPrefixConflict_mkAlt_left (r1 r2 rOther : Regex) :
+    DenotPrefixConflict (Regex.mkAlt r1 r2) rOther ↔
+      DenotPrefixConflict r1 rOther ∨ DenotPrefixConflict r2 rOther := by
+  unfold DenotPrefixConflict
+  constructor
+  · rintro ⟨u, v, hv, h12, hO⟩
+    rw [Regex.matches_mkAlt] at h12
+    rcases h12 with h1 | h2
+    · exact Or.inl ⟨u, v, hv, h1, hO⟩
+    · exact Or.inr ⟨u, v, hv, h2, hO⟩
+  · rintro (⟨u, v, hv, h1, hO⟩ | ⟨u, v, hv, h2, hO⟩)
+    · exact ⟨u, v, hv, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inl h1), hO⟩
+    · exact ⟨u, v, hv, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inr h2), hO⟩
+
+/-- **Distributivity of Weak Prefix/Overlap over Union**. -/
+theorem denotPrefixOrOverlap_mkAlt_left (r1 r2 rOther : Regex) :
+    DenotPrefixOrOverlap (Regex.mkAlt r1 r2) rOther ↔
+      DenotPrefixOrOverlap r1 rOther ∨ DenotPrefixOrOverlap r2 rOther := by
+  unfold DenotPrefixOrOverlap
+  constructor
+  · rintro ⟨u, v, h12, hO⟩
+    rw [Regex.matches_mkAlt] at h12
+    rcases h12 with h1 | h2
+    · exact Or.inl ⟨u, v, h1, hO⟩
+    · exact Or.inr ⟨u, v, h2, hO⟩
+  · rintro (⟨u, v, h1, hO⟩ | ⟨u, v, h2, hO⟩)
+    · exact ⟨u, v, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inl h1), hO⟩
+    · exact ⟨u, v, (Regex.matches_mkAlt r1 r2 u).mpr (Or.inr h2), hO⟩
 
 end FusionSemantics
 end Lasp

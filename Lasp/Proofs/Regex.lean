@@ -95,32 +95,99 @@ theorem matches_mkSeq (r1 r2 : Regex) (w : List UInt8) :
       exact ⟨w2, w3, rfl, h2, h3⟩
   · rfl
 
+theorem matches_tryMergeAltBytes {a b m : Regex}
+    (h : tryMergeAltBytes a b = some m) (w : List UInt8) :
+    m.Matches w ↔ a.Matches w ∨ b.Matches w := by
+  cases a <;> cases b <;> simp [tryMergeAltBytes] at h
+  rename_i s1 s2
+  subst h
+  rw [matches_mkBytes]
+  simp only [Matches, ByteSet.mem_union, Bool.or_eq_true]
+  constructor
+  · rintro ⟨b, rfl, h1 | h2⟩
+    · exact Or.inl ⟨b, rfl, h1⟩
+    · exact Or.inr ⟨b, rfl, h2⟩
+  · rintro (⟨b, rfl, h1⟩ | ⟨b, rfl, h2⟩)
+    · exact ⟨b, rfl, Or.inl h1⟩
+    · exact ⟨b, rfl, Or.inr h2⟩
+
+theorem matches_insertAlt (a b : Regex) (w : List UInt8) :
+    (insertAlt a b).Matches w ↔ a.Matches w ∨ b.Matches w := by
+  induction b with
+  | bot => simp [insertAlt, Matches]
+  | alt x y _ ihy =>
+    unfold insertAlt
+    split
+    · rename_i hEq
+      have h : a = x := by simpa using hEq
+      subst h
+      simp only [Matches]
+      constructor
+      · intro hx; exact Or.inr hx
+      · rintro (hx | hx | hy)
+        · exact Or.inl hx
+        · exact Or.inl hx
+        · exact Or.inr hy
+    · cases hM : tryMergeAltBytes a x with
+      | some m =>
+        have hm := matches_tryMergeAltBytes hM w
+        dsimp only
+        split
+        · rename_i hBot
+          have hb : m = .bot := by simpa using hBot
+          subst hb
+          simp only [Matches, false_iff, not_or] at hm
+          simp only [Matches]
+          constructor
+          · intro hy; exact Or.inr (Or.inr hy)
+          · rintro (ha | hx | hy)
+            · exact absurd ha hm.1
+            · exact absurd hx hm.2
+            · exact hy
+        · simp only [Matches, hm]
+          constructor
+          · rintro ((ha | hx) | hy)
+            · exact Or.inl ha
+            · exact Or.inr (Or.inl hx)
+            · exact Or.inr (Or.inr hy)
+          · rintro (ha | hx | hy)
+            · exact Or.inl (Or.inl ha)
+            · exact Or.inl (Or.inr hx)
+            · exact Or.inr hy
+      | none =>
+        simp only [Matches, ihy]
+        constructor
+        · rintro (hx | ha | hy)
+          · exact Or.inr (Or.inl hx)
+          · exact Or.inl ha
+          · exact Or.inr (Or.inr hy)
+        · rintro (ha | hx | hy)
+          · exact Or.inr (Or.inl ha)
+          · exact Or.inl hx
+          · exact Or.inr (Or.inr hy)
+  | eps | bytes _ | seq _ _ | star _ | inter _ _ | compl _ =>
+    unfold insertAlt
+    split
+    · rename_i hEq
+      have h := beq_iff_eq.mp hEq
+      subst h
+      simp [Matches]
+    · cases hM : tryMergeAltBytes a _ with
+      | some m => exact matches_tryMergeAltBytes hM w
+      | none => rfl
+
 theorem matches_mkAlt (r1 r2 : Regex) (w : List UInt8) :
     (mkAlt r1 r2).Matches w ↔ (Regex.alt r1 r2).Matches w := by
   revert w
   fun_cases mkAlt r1 r2 <;> intro w
   · simp [Matches]
   · simp [Matches]
-  · rename_i s1 s2
-    rw [matches_mkBytes]
-    simp only [Matches, ByteSet.mem_union, Bool.or_eq_true]
-    constructor
-    · rintro ⟨b, rfl, h1 | h2⟩
-      · exact Or.inl ⟨b, rfl, h1⟩
-      · exact Or.inr ⟨b, rfl, h2⟩
-    · rintro (⟨b, rfl, h1⟩ | ⟨b, rfl, h2⟩)
-      · exact ⟨b, rfl, Or.inl h1⟩
-      · exact ⟨b, rfl, Or.inr h2⟩
   · rename_i a b _
     rw [matches_mkAlt a (mkAlt b r2) w]
     simp only [Matches]
     rw [matches_mkAlt b r2 w]
     simp only [Matches, or_assoc]
-  · rename_i hEq
-    have h : r1 = r2 := by simpa using hEq
-    subst h
-    simp [Matches]
-  · rfl
+  · exact matches_insertAlt r1 r2 w
 
 theorem matches_mkStar (r : Regex) (w : List UInt8) :
     (mkStar r).Matches w ↔ (Regex.star r).Matches w := by
@@ -160,30 +227,107 @@ theorem matches_mkStar (r : Regex) (w : List UInt8) :
         · exact hwxs z h2
   · rfl
 
+theorem matches_tryMergeInterBytes {a b m : Regex}
+    (h : tryMergeInterBytes a b = some m) (w : List UInt8) :
+    m.Matches w ↔ a.Matches w ∧ b.Matches w := by
+  cases a <;> cases b <;> simp [tryMergeInterBytes] at h
+  rename_i s1 s2
+  subst h
+  rw [matches_mkBytes]
+  simp only [Matches, ByteSet.mem_inter, Bool.and_eq_true]
+  constructor
+  · rintro ⟨b, rfl, h1, h2⟩
+    exact ⟨⟨b, rfl, h1⟩, ⟨b, rfl, h2⟩⟩
+  · rintro ⟨⟨b1, hEq1, h1⟩, ⟨b2, hEq2, h2⟩⟩
+    have hb : b1 = b2 := by
+      rw [hEq1] at hEq2
+      injection hEq2
+    subst hb
+    exact ⟨b1, hEq1, h1, h2⟩
+
+theorem matches_insertInter (a b : Regex) (w : List UInt8) :
+    (insertInter a b).Matches w ↔ a.Matches w ∧ b.Matches w := by
+  induction b with
+  | bot => simp [insertInter, Matches]
+  | inter x y _ ihy =>
+    unfold insertInter
+    split
+    · rename_i hEq
+      have h : a = x := by simpa using hEq
+      subst h
+      simp only [Matches]
+      exact ⟨fun ⟨hx, hy⟩ => ⟨hx, hx, hy⟩, fun ⟨_, hx, hy⟩ => ⟨hx, hy⟩⟩
+    · cases hM : tryMergeInterBytes a x with
+      | some m =>
+        have hm := matches_tryMergeInterBytes hM w
+        dsimp only
+        split
+        · rename_i hBot
+          have hb : m = .bot := by simpa using hBot
+          subst hb
+          simp only [Matches, false_iff, not_and] at hm
+          simp only [Matches, false_iff]
+          rintro ⟨ha, hx, _⟩
+          exact hm ha hx
+        · simp only [Matches, hm]
+          exact ⟨fun ⟨⟨ha, hx⟩, hy⟩ => ⟨ha, hx, hy⟩, fun ⟨ha, hx, hy⟩ => ⟨⟨ha, hx⟩, hy⟩⟩
+      | none =>
+        dsimp only
+        split
+        · rename_i hBot
+          have hb : insertInter a y = .bot := by simpa using hBot
+          rw [hb] at ihy
+          simp only [Matches, false_iff, not_and] at ihy
+          simp only [Matches, false_iff]
+          rintro ⟨ha, _, hy⟩
+          exact ihy ha hy
+        · simp only [Matches, ihy]
+          exact ⟨fun ⟨hx, ha, hy⟩ => ⟨ha, hx, hy⟩, fun ⟨ha, hx, hy⟩ => ⟨hx, ha, hy⟩⟩
+  | eps | bytes _ | seq _ _ | alt _ _ | star _ | compl _ =>
+    unfold insertInter
+    split
+    · rename_i hEq
+      have h := beq_iff_eq.mp hEq
+      subst h
+      simp [Matches]
+    · cases hM : tryMergeInterBytes a _ with
+      | some m => exact matches_tryMergeInterBytes hM w
+      | none => rfl
+
 theorem matches_mkInter (r1 r2 : Regex) (w : List UInt8) :
     (mkInter r1 r2).Matches w ↔ (Regex.inter r1 r2).Matches w := by
-  fun_cases mkInter r1 r2
-  · simp [Matches]
-  · simp [Matches]
-  · rename_i s1 s2
-    rw [matches_mkBytes]
-    simp only [Matches, ByteSet.mem_inter, Bool.and_eq_true]
-    constructor
-    · rintro ⟨b, rfl, h1, h2⟩
-      exact ⟨⟨b, rfl, h1⟩, ⟨b, rfl, h2⟩⟩
-    · rintro ⟨⟨b1, hEq1, h1⟩, ⟨b2, hEq2, h2⟩⟩
-      have hb : b1 = b2 := by
-        rw [hEq1] at hEq2
-        injection hEq2
-      subst hb
-      exact ⟨b1, hEq1, h1, h2⟩
-  · simp [Matches]
-  · simp [Matches]
-  · rename_i hEq
-    have h : r1 = r2 := by simpa using hEq
-    subst h
-    simp [Matches]
-  · rfl
+  induction r1 generalizing r2 w with
+  | bot => simp [mkInter, Matches]
+  | inter a b iha ihb =>
+    cases r2 with
+    | bot => simp [mkInter, Matches]
+    | compl c =>
+      cases c with
+      | bot => simp [mkInter, Matches]
+      | _ =>
+        simp only [mkInter, iha, Matches, ihb, and_assoc]
+    | _ =>
+      simp only [mkInter, iha, Matches, ihb, and_assoc]
+  | compl c _ =>
+    cases c with
+    | bot =>
+      cases r2 <;> simp [mkInter, Matches]
+    | _ =>
+      cases r2 with
+      | bot => simp [mkInter, Matches]
+      | compl c2 =>
+        cases c2 with
+        | bot => simp [mkInter, Matches]
+        | _ => exact matches_insertInter _ _ w
+      | _ => exact matches_insertInter _ _ w
+  | eps | bytes _ | seq _ _ | alt _ _ | star _ =>
+    cases r2 with
+    | bot => simp [mkInter, Matches]
+    | compl c2 =>
+      cases c2 with
+      | bot => simp [mkInter, Matches]
+      | _ => exact matches_insertInter _ _ w
+    | _ => exact matches_insertInter _ _ w
 
 theorem matches_mkCompl (r : Regex) (w : List UInt8) :
     (mkCompl r).Matches w ↔ (Regex.compl r).Matches w := by

@@ -45,6 +45,23 @@ def rename (rNT : Ren ntSig ntSig') (rLoop : Ren loopSig loopSig') :
   | .map f rest => .map f (rename rNT rLoop rest)
   | .loop lid rest => .loop (rLoop lid) (rename rNT rLoop rest)
 
+/-- Partially project all NT and loop indices inside an `NTSeq` into a compacted sub-signature. -/
+def project (pNT : ∀ {r}, Idx ntSig r → Option (Idx ntSig' r))
+    (pLoop : ∀ {a}, Idx loopSig a → Option (Idx loopSig' a)) :
+    NTSeq ntSig loopSig arr α β → Option (NTSeq ntSig' loopSig' arr α β)
+  | .nil => some .nil
+  | .cons nid rest => do
+    let nid' ← pNT nid
+    let rest' ← project pNT pLoop rest
+    return .cons nid' rest'
+  | .map f rest => do
+    let rest' ← project pNT pLoop rest
+    return .map f rest'
+  | .loop lid rest => do
+    let lid' ← pLoop lid
+    let rest' ← project pNT pLoop rest
+    return .loop lid' rest'
+
 /-- Append two `NTSeq`s, automatically fusing adjacent `map` steps. -/
 def append [Action arr] :
     NTSeq ntSig loopSig arr α β → NTSeq ntSig loopSig arr β γ →
@@ -90,6 +107,13 @@ def rename (rNT : Ren ntSig ntSig') (rLoop : Ren loopSig loopSig')
     (p : TermProd ntSig loopSig arr Tok Payload r) :
     TermProd ntSig' loopSig' arr Tok Payload r :=
   ⟨p.tok, p.seq.rename rNT rLoop⟩
+
+def project (pNT : ∀ {x}, Idx ntSig x → Option (Idx ntSig' x))
+    (pLoop : ∀ {a}, Idx loopSig a → Option (Idx loopSig' a))
+    (p : TermProd ntSig loopSig arr Tok Payload r) :
+    Option (TermProd ntSig' loopSig' arr Tok Payload r) := do
+  let seq' ← p.seq.project pNT pLoop
+  return ⟨p.tok, seq'⟩
 
 end TermProd
 
@@ -141,6 +165,218 @@ def stats (g : DGNF arr Tok Payload α) : DGNFStats :=
   { ntCount := g.ntSig.length
     loopCount := g.loopSig.length
     prodCount := countNTs g.nts + countLoops g.loops }
+
+-- ---------------------------------------------------------------------------
+-- Typed, Semantics-Preserving Pre-Fusion DGNF Compaction
+-- ---------------------------------------------------------------------------
+
+/-- A typed sub-signature projection selecting a subset of `sig` with an injection
+    `embed : Ren kept sig` and partial inverse `proj : Idx sig r → Option (Idx kept r)`. -/
+structure SubSig (sig : List Type) : Type 1 where
+  kept       : List Type
+  embed      : Ren kept sig
+  proj       : ∀ {r : Type}, Idx sig r → Option (Idx kept r)
+  proj_embed : ∀ {r : Type} (i : Idx kept r), proj (embed i) = some i
+  embed_proj : ∀ {r : Type} (i : Idx sig r) (j : Idx kept r), proj i = some j → embed j = i
+
+def SubSig.consKeep (α : Type) {rest : List Type} (sub : SubSig rest) : SubSig (α :: rest) :=
+  { kept := α :: sub.kept
+    embed := fun
+      | .here => .here
+      | .there j => .there (sub.embed j)
+    proj := fun
+      | .here => some .here
+      | .there i => (sub.proj i).map .there
+    proj_embed := by
+      intro r i
+      cases i with
+      | here => rfl
+      | there j => simp [sub.proj_embed j]
+    embed_proj := by
+      intro r i j h
+      cases i with
+      | here => injection h with hj; subst hj; rfl
+      | there i' =>
+        cases hp : sub.proj i' with
+        | none => simp [hp] at h
+        | some j' =>
+          simp [hp] at h; subst h
+          exact congrArg Idx.there (sub.embed_proj i' j' hp) }
+
+def SubSig.consDrop (α : Type) {rest : List Type} (sub : SubSig rest) : SubSig (α :: rest) :=
+  { kept := sub.kept
+    embed := fun j => .there (sub.embed j)
+    proj := fun
+      | .here => none
+      | .there i => sub.proj i
+    proj_embed := fun j => sub.proj_embed j
+    embed_proj := by
+      intro r i j h
+      cases i with
+      | here => cases h
+      | there i' => exact congrArg Idx.there (sub.embed_proj i' j h) }
+
+def SubSig.ofMask : (sig : List Type) → List Bool → SubSig sig
+  | [], _ =>
+    { kept := []
+      embed := fun i => nomatch i
+      proj := fun i => nomatch i
+      proj_embed := fun i => nomatch i
+      embed_proj := fun i => nomatch i }
+  | α :: rest, [] => SubSig.consKeep α (SubSig.ofMask rest [])
+  | α :: rest, keep :: bs =>
+    let sub := SubSig.ofMask rest bs
+    if keep then SubSig.consKeep α sub else SubSig.consDrop α sub
+
+/-- Construct an `HList F kept` fallibly from a builder `f : Idx kept r → Option (F r)`. -/
+def buildHListOption {F : Type → Type 1} :
+    (kept : List Type) → (∀ {r}, Idx kept r → Option (F r)) → Option (HList F kept)
+  | [], _ => some .nil
+  | _ :: rest, f => do
+    let x ← f .here
+    let xs ← buildHListOption rest (fun i => f (.there i))
+    return .cons x xs
+
+/-- Project a list of `TermProd`s into a compacted sub-signature. -/
+def projectTerms (pNT : ∀ {x}, Idx ns x → Option (Idx ns' x))
+    (pLoop : ∀ {a}, Idx ls a → Option (Idx ls' a)) :
+    List (TermProd ns ls arr Tok Payload r) → Option (List (TermProd ns' ls' arr Tok Payload r))
+  | [] => some []
+  | tp :: rest => do
+    let tp' ← tp.project pNT pLoop
+    let rest' ← projectTerms pNT pLoop rest
+    return tp' :: rest'
+
+def projectNTDef (pNT : ∀ {x}, Idx ns x → Option (Idx ns' x))
+    (pLoop : ∀ {a}, Idx ls a → Option (Idx ls' a))
+    (d : ClosedNTDef ns ls arr Tok Payload r) :
+    Option (ClosedNTDef ns' ls' arr Tok Payload r) := do
+  let terms' ← projectTerms pNT pLoop d.terms
+  return { label := d.label, terms := terms', eps := d.eps }
+
+def projectLoopDef (pNT : ∀ {x}, Idx ns x → Option (Idx ns' x))
+    (pLoop : ∀ {a}, Idx ls a → Option (Idx ls' a))
+    (d : ClosedLoopDef ns ls arr Tok Payload acc) :
+    Option (ClosedLoopDef ns' ls' arr Tok Payload acc) := do
+  let terms' ← projectTerms pNT pLoop d.terms
+  return { label := d.label, elem := d.elem, step := d.step, terms := terms' }
+
+/-- Pass 1: Inline calls to pure-ε NTs (`terms = []`, `eps = some e`) directly as
+    `.map (actPair actId (actConst e))` so they become unreachable and get pruned. -/
+def inlinePureEpsSeq [Action arr] {ns ls : List Type}
+    (nts : HList (ClosedNTDef ns ls arr Tok Payload) ns) :
+    {x y : Type} → NTSeq ns ls arr x y → NTSeq ns ls arr x y
+  | _, _, .nil => .nil
+  | _, _, .map f rest => .map f (inlinePureEpsSeq nts rest)
+  | _, _, .loop lid rest => .loop lid (inlinePureEpsSeq nts rest)
+  | _, _, .cons nid rest =>
+    let d := HList.lookup nid nts
+    match d.terms, d.eps with
+    | [], some e =>
+      .map (Action.actPair Action.actId (Action.actConst e)) (inlinePureEpsSeq nts rest)
+    | _, _ =>
+      .cons nid (inlinePureEpsSeq nts rest)
+
+def inlinePureEps [Action arr] (g : DGNF arr Tok Payload α) : DGNF arr Tok Payload α :=
+  let inlineTerm {r : Type} (tp : TermProd g.ntSig g.loopSig arr Tok Payload r) :
+      TermProd g.ntSig g.loopSig arr Tok Payload r :=
+    ⟨tp.tok, inlinePureEpsSeq g.nts tp.seq⟩
+  { ntSig := g.ntSig
+    loopSig := g.loopSig
+    start := g.start
+    nts := HList.map (fun d => { d with terms := d.terms.map inlineTerm }) g.nts
+    loops := HList.map (fun d => { d with terms := d.terms.map inlineTerm }) g.loops }
+
+private def collectSeqRefs {ns ls : List Type} :
+    {x y : Type} → NTSeq ns ls arr x y → Array Nat × Array Nat → Array Nat × Array Nat
+  | _, _, .nil, acc => acc
+  | _, _, .map _ rest, acc => collectSeqRefs rest acc
+  | _, _, .cons nid rest, (nsAcc, lsAcc) => collectSeqRefs rest (nsAcc.push nid.toNat, lsAcc)
+  | _, _, .loop lid rest, (nsAcc, lsAcc) => collectSeqRefs rest (nsAcc, lsAcc.push lid.toNat)
+
+private def collectTermsRefs {ns ls : List Type} {r : Type}
+    (terms : List (TermProd ns ls arr Tok Payload r)) : Array Nat × Array Nat :=
+  terms.foldl (fun acc tp => collectSeqRefs tp.seq acc) (#[], #[])
+
+private def collectNTAdj {ns ls : List Type} :
+    {sig : List Type} → HList (ClosedNTDef ns ls arr Tok Payload) sig → List (Array Nat × Array Nat)
+  | [], .nil => []
+  | _ :: _, .cons d ds => collectTermsRefs d.terms :: collectNTAdj ds
+
+private def collectLoopAdj {ns ls : List Type} :
+    {sig : List Type} → HList (ClosedLoopDef ns ls arr Tok Payload) sig → List (Array Nat × Array Nat)
+  | [], .nil => []
+  | _ :: _, .cons d ds => collectTermsRefs d.terms :: collectLoopAdj ds
+
+/-- O(|V| + |E|) array-cursor BFS computing reachable NT and loop masks from `g.start`. -/
+def computeReachable (g : DGNF arr Tok Payload α) : List Bool × List Bool := Id.run do
+  let ntAdj := (collectNTAdj g.nts).toArray
+  let loopAdj := (collectLoopAdj g.loops).toArray
+  let nNTs := ntAdj.size
+  let nLoops := loopAdj.size
+  let mut ntVis := Array.replicate nNTs false
+  let mut loopVis := Array.replicate nLoops false
+  let mut ntQ : Array Nat := #[]
+  let mut loopQ : Array Nat := #[]
+  let startIdx := g.start.toNat
+  if startIdx < nNTs then
+    ntVis := ntVis.set! startIdx true
+    ntQ := ntQ.push startIdx
+  let mut ntHead := 0
+  let mut loopHead := 0
+  while ntHead < ntQ.size || loopHead < loopQ.size do
+    while ntHead < ntQ.size do
+      let u := ntQ[ntHead]!
+      ntHead := ntHead + 1
+      let (ntEdges, loopEdges) := ntAdj[u]!
+      for v in ntEdges do
+        if v < nNTs && !ntVis[v]! then
+          ntVis := ntVis.set! v true
+          ntQ := ntQ.push v
+      for l in loopEdges do
+        if l < nLoops && !loopVis[l]! then
+          loopVis := loopVis.set! l true
+          loopQ := loopQ.push l
+    while loopHead < loopQ.size do
+      let u := loopQ[loopHead]!
+      loopHead := loopHead + 1
+      let (ntEdges, loopEdges) := loopAdj[u]!
+      for v in ntEdges do
+        if v < nNTs && !ntVis[v]! then
+          ntVis := ntVis.set! v true
+          ntQ := ntQ.push v
+      for l in loopEdges do
+        if l < nLoops && !loopVis[l]! then
+          loopVis := loopVis.set! l true
+          loopQ := loopQ.push l
+  return (ntVis.toList, loopVis.toList)
+
+/-- Pass 2: Prune all unreachable NTs and loops from a closed `DGNF` using a typed
+    `SubSig` projection (zero `unsafeCoerce`). -/
+def pruneUnreachable (g : DGNF arr Tok Payload α) : DGNF arr Tok Payload α :=
+  let (ntMask, loopMask) := computeReachable g
+  let subNT := SubSig.ofMask g.ntSig ntMask
+  let subLoop := SubSig.ofMask g.loopSig loopMask
+  let compacted? : Option (DGNF arr Tok Payload α) := do
+    let start' ← subNT.proj g.start
+    let nts' ← buildHListOption subNT.kept (fun i =>
+      projectNTDef subNT.proj subLoop.proj (HList.lookup (subNT.embed i) g.nts))
+    let loops' ← buildHListOption subLoop.kept (fun i =>
+      projectLoopDef subNT.proj subLoop.proj (HList.lookup (subLoop.embed i) g.loops))
+    return {
+      ntSig := subNT.kept
+      loopSig := subLoop.kept
+      start := start'
+      nts := nts'
+      loops := loops'
+    }
+  compacted?.getD g
+
+/-- Typed, formally verified pre-fusion DGNF compaction:
+    1. Inlines pure-ε NTs (`terms = []`, `eps = some e`).
+    2. Prunes all unreachable dead NTs and loops before `Fusion.fuse` and `Codegen`. -/
+def compact [Action arr] (g : DGNF arr Tok Payload α) : DGNF arr Tok Payload α :=
+  pruneUnreachable (inlinePureEps g)
 
 end DGNF
 
@@ -585,9 +821,9 @@ def closeLoops {ntSig loopSig : List Type} :
   | [], .nil => .nil
   | _ :: _, .cons d ds => .cons ⟨d.label, d.elem, d.step, d.terms⟩ (closeLoops ds)
 
-/-- Normalize a closed, typechecked grammar into a statically placeholder-free `DGNF`.
-    Total: `norm_no_leftover_vars` proves every `vars` list in `res.st` is empty. -/
-def normalize [DecidableEq Tok] [Action arr]
+/-- Raw compositional normalization of a closed, typechecked grammar into a statically
+    placeholder-free `DGNF` (before pre-fusion dead-NT compaction). -/
+def normalizeRaw [DecidableEq Tok] [Action arr]
     (cg : CheckedGrammar arr Tok Payload α) :
     DGNF arr Tok Payload α :=
   let initSt : OpenState arr Tok Payload := ⟨[], [], .nil, .nil⟩
@@ -597,6 +833,16 @@ def normalize [DecidableEq Tok] [Action arr]
     start := res.val
     nts := closeNTs res.st.nts
     loops := closeLoops res.st.loops }
+
+/-- Normalize a closed, typechecked grammar into a compacted, statically placeholder-free `DGNF`.
+    Total: `norm_no_leftover_vars` proves every `vars` list in `res.st` is empty, and
+    `DGNF.compact` inlines pure-ε NTs and prunes all unreachable dead NTs & loops while
+    preserving exact language semantics (`normalize_sound`) and DGNF invariants
+    (`normalize_validate_nil`). -/
+def normalize [DecidableEq Tok] [Action arr]
+    (cg : CheckedGrammar arr Tok Payload α) :
+    DGNF arr Tok Payload α :=
+  DGNF.compact (normalizeRaw cg)
 
 end DGNFNorm
 

@@ -42,6 +42,10 @@ def toGrammar (g : Hoas [] arr Tok Payload α) : Grammar arr Tok Payload [] α :
 def liftClosed (g : Hoas [] arr Tok Payload α) : Hoas ctx arr Tok Payload α :=
   ⟨fun _ => g.run (fun i => nomatch i)⟩
 
+/-- Weaken a HOAS grammar from context `ctx` into `β :: ctx`. -/
+def weaken {β : Type} (g : Hoas ctx arr Tok Payload α) : Hoas (β :: ctx) arr Tok Payload α :=
+  ⟨fun r => g.run (Ren.comp r Ren.weaken)⟩
+
 -- ---------------------------------------------------------------------------
 -- Core Algebraic Primitives
 -- ---------------------------------------------------------------------------
@@ -189,6 +193,188 @@ def chainl1 (term : Hoas ctx SAct Tok Payload α)
     ⟨fun (acc, (f, rhs)) => f acc rhs, .raw "(fun p => p.2.1 p.1 p.2.2)" true "" ""⟩
     term
     (seq op term)
+
+-- ---------------------------------------------------------------------------
+-- First-Class Single-Loop Precedence-Climbing / Pratt Combinator
+-- ---------------------------------------------------------------------------
+
+/-- Operator associativity for single-loop precedence climbing (`Hoas.exprPrec`). -/
+inductive Assoc where
+  | left
+  | right
+  | nonAssoc
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+/-- Infix operator descriptor with binding precedence (higher binds tighter),
+    associativity, and binary combiner. -/
+structure InfixOp (α : Type) where
+  prec    : Nat
+  assoc   : Assoc := .left
+  combine : α → α → α
+
+/-- Shunting-yard / precedence-climbing stack state used inside `Hoas.exprPrec`'s
+    single `foldL1` loop. -/
+structure PrecState (α : Type) where
+  cur   : α
+  stack : List (α × InfixOp α)
+
+namespace PrecState
+
+@[inline] def init (x : α) : PrecState α := ⟨x, []⟩
+
+/-- Reduce pending operators on the stack that bind tighter than (or, for left-associative
+    operators, equally tightly as) incoming operator `op`. -/
+def reduce (op : InfixOp α) (cur : α) : List (α × InfixOp α) → α × List (α × InfixOp α)
+  | [] => (cur, [])
+  | (lhs, topOp) :: rest =>
+    if topOp.prec > op.prec || (topOp.prec == op.prec && topOp.assoc == .left) then
+      reduce op (topOp.combine lhs cur) rest
+    else
+      (cur, (lhs, topOp) :: rest)
+
+/-- Advance the shunting-yard state by one `(op, rhs)` pair. -/
+@[inline] def step (st : PrecState α) (pair : InfixOp α × α) : PrecState α :=
+  let (op, rhs) := pair
+  let (cur', stack') := reduce op st.cur st.stack
+  ⟨rhs, (cur', op) :: stack'⟩
+
+/-- Drain all remaining pending operators into the final expression value. -/
+@[inline] def finish (st : PrecState α) : α :=
+  st.stack.foldl (fun cur (lhs, op) => op.combine lhs cur) st.cur
+
+end PrecState
+
+/-- Phantom-typed source-name carrier populated automatically at call sites via
+    `by lasp_type_src` so `Hoas.exprPrec` / `Hoas.precedenceTable` work seamlessly
+    with `compile_parser` without requiring manual type-name strings. -/
+structure TypeSrc (α : Type) where
+  src : String
+
+section PrecElab
+open Lean Elab Tactic Meta PrettyPrinter
+
+/-- Auto-param tactic inspecting the target `TypeSrc α` at the call site to capture
+    the fully-qualified Lean source name of `α` for staged codegen (`compile_parser`),
+    falling back to `""` for abstract type variables. -/
+elab "lasp_type_src" : tactic => do
+  let goalTy ← getMainTarget
+  let goalTy ← whnf goalTy
+  if goalTy.isAppOfArity ``TypeSrc 1 then
+    let α ← instantiateMVars goalTy.appArg!
+    let src ←
+      if α.hasFVar || α.hasMVar then
+        pure ""
+      else
+        try
+          withOptions (fun opts =>
+            opts
+              |>.setBool `pp.fullNames true
+              |>.setBool `pp.funBinderTypes true
+              |>.setBool `pp.explicit false
+              |>.setBool `pp.universes false
+              |>.setBool `pp.notation true) do
+            let fmt ← PrettyPrinter.ppExpr α
+            pure fmt.pretty
+        catch _ =>
+          pure ""
+    let val ← mkAppOptM ``TypeSrc.mk #[some α, some (toExpr src)]
+    closeMainGoal `lasp_type_src val
+  else
+    throwError "lasp_type_src: expected target of the form `Lasp.Hoas.TypeSrc α`, got {goalTy}"
+
+end PrecElab
+
+/-- Postfix operator loop (`atom postfixOp*`) in O(1) stack. -/
+def withPostfix {ctx : List Type} {Tok : Type} {Payload : Tok → Type} {α : Type}
+    (atom : Hoas ctx SAct Tok Payload α)
+    (postfixOp : Hoas ctx SAct Tok Payload (α → α)) :
+    Hoas ctx SAct Tok Payload α :=
+  foldL1
+    ⟨fun (acc, f) => f acc, .raw "(fun p => p.2 p.1)" true "" ""⟩
+    atom
+    postfixOp
+
+/-- Prefix operator wrapper (`prefixOp* atom`) in a single recursive NT. -/
+def withPrefix {ctx : List Type} {Tok : Type} {Payload : Tok → Type} {α : Type}
+    (prefixOp : Hoas ctx SAct Tok Payload (α → α))
+    (atom : Hoas ctx SAct Tok Payload α) :
+    Hoas ctx SAct Tok Payload α :=
+  fix fun u => ap (weaken prefixOp) u <|> weaken atom
+
+/--
+First-class single-loop precedence-climbing / shunting-yard combinator
+(`atom (infixOp atom)*`).
+
+Instead of chaining `N` nested `chainl1` layers (which duplicates `FIRST(atom)` `N` times
+across `N` nonterminals and `N` DFAs), `exprPrec` shares `atom` once via `Hoas.share` and
+parses ALL precedence levels inside a **single** O(1)-stack `foldL1` loop using `PrecState`.
+Works out-of-the-box with both `compile_parser` and `Fusion.interpFused`.
+-/
+def exprPrec {ctx : List Type} {Tok : Type} {Payload : Tok → Type} {α : Type}
+    (atom : Hoas ctx SAct Tok Payload α)
+    (infixOp : Hoas ctx SAct Tok Payload (InfixOp α))
+    (tySrc : TypeSrc α := by lasp_type_src) :
+    Hoas ctx SAct Tok Payload α :=
+  let s := tySrc.src
+  let stateTy := if s.isEmpty then "" else s!"Lasp.Hoas.PrecState ({s})"
+  let initAct : SAct α (PrecState α) :=
+    ⟨PrecState.init, .raw "Lasp.Hoas.PrecState.init" true s stateTy⟩
+  let stepAct : SAct (PrecState α × (InfixOp α × α)) (PrecState α) :=
+    ⟨fun p => PrecState.step p.1 p.2,
+     .raw "(fun p => Lasp.Hoas.PrecState.step p.1 p.2)" true "" stateTy⟩
+  let finishAct : SAct (PrecState α) α :=
+    ⟨PrecState.finish, .raw "Lasp.Hoas.PrecState.finish" true stateTy s⟩
+  share atom fun a =>
+    map finishAct (foldL1 stepAct (map initAct a) (seq (weaken infixOp) a))
+
+/-- Full precedence-climbing expression combinator supporting optional prefix operators,
+    optional postfix operators, and arbitrary multi-level infix operators in one loop. -/
+def exprPrecFull {ctx : List Type} {Tok : Type} {Payload : Tok → Type} {α : Type}
+    (atom : Hoas ctx SAct Tok Payload α)
+    (infixOp : Hoas ctx SAct Tok Payload (InfixOp α))
+    (prefixOp : Option (Hoas ctx SAct Tok Payload (α → α)) := none)
+    (postfixOp : Option (Hoas ctx SAct Tok Payload (α → α)) := none)
+    (tySrc : TypeSrc α := by lasp_type_src) :
+    Hoas ctx SAct Tok Payload α :=
+  let postAtom := match postfixOp with
+    | some po => withPostfix atom po
+    | none => atom
+  let operand := match prefixOp with
+    | some pre => withPrefix pre postAtom
+    | none => postAtom
+  exprPrec operand infixOp tySrc
+
+/-- A single precedence level in `Hoas.precedenceTable` (associativity + operator parsers). -/
+structure PrecLevel (ctx : List Type) (Tok : Type) (Payload : Tok → Type) (α : Type) : Type 1 where
+  assoc : Assoc := .left
+  ops   : List (Hoas ctx SAct Tok Payload (α → α → α))
+
+/--
+Declarative multi-level operator-precedence table (`levels` ordered from lowest to highest
+binding precedence) with optional prefix and postfix operators.
+Compiles ALL levels into a **single** `Hoas.exprPrec` loop with zero `FIRST(atom)` duplication.
+-/
+def precedenceTable {ctx : List Type} {Tok : Type} {Payload : Tok → Type} {α : Type}
+    (atom : Hoas ctx SAct Tok Payload α)
+    (levels : List (PrecLevel ctx Tok Payload α))
+    (prefixOp : Option (Hoas ctx SAct Tok Payload (α → α)) := none)
+    (postfixOp : Option (Hoas ctx SAct Tok Payload (α → α)) := none)
+    (tySrc : TypeSrc α := by lasp_type_src) :
+    Hoas ctx SAct Tok Payload α :=
+  let assocSrc : Assoc → String
+    | .left => "Lasp.Hoas.Assoc.left"
+    | .right => "Lasp.Hoas.Assoc.right"
+    | .nonAssoc => "Lasp.Hoas.Assoc.nonAssoc"
+  let opTy := if tySrc.src.isEmpty then "" else s!"Lasp.Hoas.InfixOp ({tySrc.src})"
+  let rec buildOps (prec : Nat) : List (PrecLevel ctx Tok Payload α) →
+      List (Hoas ctx SAct Tok Payload (InfixOp α))
+    | [] => []
+    | lvl :: rest =>
+      let tagAct : SAct (α → α → α) (InfixOp α) :=
+        ⟨fun f => ⟨prec, lvl.assoc, f⟩,
+         .raw s!"(fun f => Lasp.Hoas.InfixOp.mk {prec} {assocSrc lvl.assoc} f)" true "" opTy⟩
+      lvl.ops.map (map tagAct) ++ buildOps (prec + 1) rest
+  exprPrecFull atom (choice (buildOps 0 levels)) prefixOp postfixOp tySrc
 
 end StagedHelpers
 
