@@ -1275,9 +1275,12 @@ private def renderSkipDFACmd (skipRules trailingRejRules : List PriorityRegex) :
         s!"      let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
         edgesSrc ++
         s!"    else\n      {finishExpr}\n"
+    let usesBest := match st.accept? with | some .skip | some .reject => false | _ => true
+    let bkParam := if usesBest then "bestKind" else "_bestKind"
+    let bpParam := if usesBest then "bestPos" else "_bestPos"
     bodyAll := bodyAll ++
       s!"  private partial def {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
-      s!"(startPos : USize) (bestKind : UInt8) (bestPos : USize) (pos : USize) : USize :=\n{body}"
+      s!"(startPos : USize) ({bkParam} : UInt8) ({bpParam} : USize) (pos : USize) : USize :=\n{body}"
   bodyAll := bodyAll ++
     s!"  partial def skipWs (bs : ByteArray) (len : USize) (hlen : len = bs.usize) (pos : USize) : USize :=\n" ++
     s!"    skip_s0 bs len hlen pos (0 : UInt8) pos pos\n"
@@ -1501,8 +1504,10 @@ private def renderHoistedDirectDFA (dfaName : String) (dfa : CompiledDFA) : GenM
         s!"{ind2}let b := Lasp.Runtime.getByte bs len hlen {posAfterSelf} h\n" ++
         edgesSrc ++
         s!"{ind1}else\n{ind2}{finRet}\n"
+      let bkParam := if st.accept?.isSome then "_bestKind" else "bestKind"
+      let bpParam := if st.accept?.isSome then "_bestPos" else "bestPos"
       return s!"{ind0}{defHdr} {fnName} (bs : ByteArray) (len : USize) (hlen : len = bs.usize) " ++
-             s!"(tokStart : USize) (bestKind : UInt64) (bestPos : USize) (pos : USize) : UInt64 :=\n{body}"
+             s!"(tokStart : USize) ({bkParam} : UInt64) ({bpParam} : USize) (pos : USize) : UInt64 :=\n{body}"
 
   let renderEntry (defHdr : String) : GenM String := do
     let mut entryBody := ""
