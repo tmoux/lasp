@@ -365,19 +365,19 @@ private inductive AcceptKind where
   | prod (idx : Nat)
   | skip
   | reject
-  deriving BEq, Repr
+  deriving BEq, Repr, Hashable
 
 private structure DFAState where
   id       : Nat
   accept?  : Option AcceptKind
   selfLoop : Option ByteSet
   edges    : List (ByteSet × Nat)
-  deriving Repr, Inhabited
+  deriving BEq, Repr, Hashable, Inhabited
 
 private structure CompiledDFA where
-  states           : Array DFAState
+  states            : Array DFAState
   needsLongestMatch : Bool
-  deriving Repr
+  deriving BEq, Repr, Hashable
 
 private abbrev DFAKey := List Regex × Regex × Regex
 
@@ -397,62 +397,213 @@ private def keyAccept (k : DFAKey) : Option AcceptKind := Id.run do
 private def stepKey (b : UInt8) (k : DFAKey) : DFAKey :=
   (k.1.map (·.deriv b), k.2.1.deriv b, k.2.2.deriv b)
 
+private def acceptKindTag : Option AcceptKind → Nat
+  | none => 0
+  | some .skip => 1
+  | some .reject => 2
+  | some (.prod i) => i + 3
+
+/-- Partition the 256-byte alphabet into the coarsest equivalence classes refined by
+    every transition `ByteSet` in `dfa`. Returns `(classes, repBytes)`. -/
+private def dfaByteClasses (dfa : CompiledDFA) : Array ByteSet × Array UInt8 := Id.run do
+  let mut seen : Std.HashSet ByteSet := {}
+  let mut uniq : Array ByteSet := #[]
+  let addSet (s : ByteSet) (sn : Std.HashSet ByteSet) (uq : Array ByteSet) :
+      Std.HashSet ByteSet × Array ByteSet :=
+    if s.isEmpty || s.isFull || sn.contains s then (sn, uq)
+    else (sn.insert s, uq.push s)
+  for st in dfa.states do
+    match st.selfLoop with
+    | some sl =>
+      let (sn, uq) := addSet sl seen uniq
+      seen := sn; uniq := uq
+    | none => pure ()
+    for (es, _) in st.edges do
+      let (sn, uq) := addSet es seen uniq
+      seen := sn; uniq := uq
+  let mut classes : Array ByteSet := #[ByteSet.full]
+  for s in uniq do
+    let mut next : Array ByteSet := Array.mkEmpty (classes.size * 2)
+    for c in classes do
+      let i1 := c.inter s
+      let i2 := c.diff s
+      if !i1.isEmpty then next := next.push i1
+      if !i2.isEmpty then next := next.push i2
+    classes := next
+  let repBytes := classes.map fun c => c.firstByte.getD 0
+  return (classes, repBytes)
+
+/-- Moore DFA minimization preserving exact accepting-tag and reject-tag distinctions.
+    Collapses equivalent Brzozowski derivative states before codegen. -/
+private def minimizeDFA (dfa : CompiledDFA) : CompiledDFA := Id.run do
+  let n := dfa.states.size
+  if n <= 1 then return dfa
+  let (classes, repBytes) := dfaByteClasses dfa
+  let numClasses := classes.size
+  if numClasses == 0 then return dfa
+  -- Build flat transition table `trans[s * numClasses + c] = dst` (sentinel `n` = dead)
+  let mut trans : Array Nat := Array.replicate (n * numClasses) n
+  for s in [0 : n] do
+    let st := dfa.states[s]!
+    let rowBase := s * numClasses
+    for c in [0 : numClasses] do
+      let b := repBytes[c]!
+      let dst? : Option Nat :=
+        match st.selfLoop with
+        | some sl => if sl.mem b then some s else none
+        | none => none
+      match dst? with
+      | some d => trans := trans.set! (rowBase + c) d
+      | none =>
+        for (es, dst) in st.edges do
+          if es.mem b then
+            trans := trans.set! (rowBase + c) dst
+            break
+  -- Initial partition grouped by exact `AcceptKind` (none / skip / reject / prod i)
+  let mut tagToBlk : Std.HashMap Nat Nat := {}
+  let mut blocks : Array (Array Nat) := #[]
+  let mut part : Array Nat := Array.replicate n 0
+  for s in [0 : n] do
+    let tag := acceptKindTag dfa.states[s]!.accept?
+    match tagToBlk.get? tag with
+    | some bi =>
+      blocks := blocks.set! bi (blocks[bi]!.push s)
+      part := part.set! s bi
+    | none =>
+      let bi := blocks.size
+      tagToBlk := tagToBlk.insert tag bi
+      blocks := blocks.push #[s]
+      part := part.set! s bi
+  -- Moore partition refinement
+  let mut changed := true
+  while changed do
+    changed := false
+    let mut newBlocks : Array (Array Nat) := Array.mkEmpty blocks.size
+    for blk in blocks do
+      if blk.size <= 1 then
+        newBlocks := newBlocks.push blk
+      else
+        let mut sigToSub : Std.HashMap (Array Nat) Nat := {}
+        let mut subBlocks : Array (Array Nat) := #[]
+        for s in blk do
+          let rowBase := s * numClasses
+          let mut sig : Array Nat := Array.mkEmpty numClasses
+          for c in [0 : numClasses] do
+            let d := trans[rowBase + c]!
+            sig := sig.push (if d == n then n else part[d]!)
+          match sigToSub.get? sig with
+          | some si =>
+            subBlocks := subBlocks.set! si (subBlocks[si]!.push s)
+          | none =>
+            let si := subBlocks.size
+            sigToSub := sigToSub.insert sig si
+            subBlocks := subBlocks.push #[s]
+        if subBlocks.size > 1 then
+          changed := true
+        for sb in subBlocks do
+          newBlocks := newBlocks.push sb
+    if changed then
+      blocks := newBlocks
+      for bi in [0 : blocks.size] do
+        for s in blocks[bi]! do
+          part := part.set! s bi
+  let m := blocks.size
+  if m >= n then
+    let needsLM := dfa.states.any fun st => st.accept?.isSome && !st.edges.isEmpty
+    return { dfa with needsLongestMatch := needsLM }
+  -- Re-index reachable minimized states in BFS order starting from `part[0]` (new state 0)
+  let startBlk := part[0]!
+  let mut blkToNew : Array Nat := Array.replicate m m
+  blkToNew := blkToNew.set! startBlk 0
+  let mut bfsQueue : Array Nat := #[startBlk]
+  let mut qHead := 0
+  while qHead < bfsQueue.size do
+    let blk := bfsQueue[qHead]!
+    qHead := qHead + 1
+    let rep := blocks[blk]![0]!
+    let rowBase := rep * numClasses
+    for c in [0 : numClasses] do
+      let dstOld := trans[rowBase + c]!
+      if dstOld < n then
+        let dstBlk := part[dstOld]!
+        if blkToNew[dstBlk]! == m then
+          let nid := bfsQueue.size
+          blkToNew := blkToNew.set! dstBlk nid
+          bfsQueue := bfsQueue.push dstBlk
+  let mut minStates : Array DFAState := Array.mkEmpty bfsQueue.size
+  for nid in [0 : bfsQueue.size] do
+    let blk := bfsQueue[nid]!
+    let rep := blocks[blk]![0]!
+    let acc := dfa.states[rep]!.accept?
+    let rowBase := rep * numClasses
+    let mut selfSet := ByteSet.empty
+    let mut edgeDsts : Array Nat := #[]
+    let mut edgeSets : Std.HashMap Nat ByteSet := {}
+    for c in [0 : numClasses] do
+      let dstOld := trans[rowBase + c]!
+      if dstOld < n then
+        let dstNew := blkToNew[part[dstOld]!]!
+        let cls := classes[c]!
+        if dstNew == nid then
+          selfSet := selfSet.union cls
+        else
+          match edgeSets.get? dstNew with
+          | some prev => edgeSets := edgeSets.insert dstNew (prev.union cls)
+          | none =>
+            edgeDsts := edgeDsts.push dstNew
+            edgeSets := edgeSets.insert dstNew cls
+    let selfOpt := if selfSet.isEmpty then none else some selfSet
+    let edges := edgeDsts.toList.map fun d => (edgeSets.getD d ByteSet.empty, d)
+    minStates := minStates.push ⟨nid, acc, selfOpt, edges⟩
+  let needsLM := minStates.any fun st => st.accept?.isSome && !st.edges.isEmpty
+  return { states := minStates, needsLongestMatch := needsLM }
+
 private def buildDFA (prodRegexes : List Regex) (skipR rejectR : Regex) : CompiledDFA := Id.run do
   let startKey : DFAKey := (prodRegexes, skipR, rejectR)
   if isDeadKey startKey then
     return { states := #[⟨0, none, none, []⟩], needsLongestMatch := false }
-  let mut keyToId : Array (DFAKey × Nat) := #[(startKey, 0)]
+  let mut keyToId : Std.HashMap DFAKey Nat := ({} : Std.HashMap DFAKey Nat).insert startKey 0
+  let mut idToKey : Array DFAKey := #[startKey]
   let mut queue : Array Nat := #[0]
   let mut qHead := 0
   let mut states : Array DFAState := #[]
-  let findOrAdd (k : DFAKey) (tbl : Array (DFAKey × Nat)) (q : Array Nat) :
-      Nat × Array (DFAKey × Nat) × Array Nat :=
-    match tbl.find? (fun p => p.1 == k) with
-    | some (_, id) => (id, tbl, q)
-    | none =>
-      let id := tbl.size
-      (id, tbl.push (k, id), q.push id)
   while qHead < queue.size do
     let sid := queue[qHead]!
     qHead := qHead + 1
-    let k := keyToId[sid]!.1
+    let k := idToKey[sid]!
     let acc := keyAccept k
     let allRegexes := (k.2.1 :: k.2.2 :: k.1).filter (· != .bot)
     let classes := Regex.charClassesMany allRegexes
     let mut selfSet := ByteSet.empty
-    let mut edgeMap : Array (Nat × ByteSet) := #[]
+    let mut edgeDsts : Array Nat := #[]
+    let mut edgeSets : Std.HashMap Nat ByteSet := {}
     for cls in classes do
       match cls.firstByte with
       | none => pure ()
       | some b =>
         let nk := stepKey b k
         if !isDeadKey nk then
-          let (dst, tbl', q') := findOrAdd nk keyToId queue
-          keyToId := tbl'
-          queue := q'
+          let dst ← match keyToId.get? nk with
+            | some id => pure id
+            | none =>
+              let id := idToKey.size
+              keyToId := keyToId.insert nk id
+              idToKey := idToKey.push nk
+              queue := queue.push id
+              pure id
           if dst == sid then
             selfSet := selfSet.union cls
           else
-            -- Merge byte sets targeting the same destination state
-            let mut found := false
-            let mut newMap : Array (Nat × ByteSet) := #[]
-            for (d, s) in edgeMap do
-              if d == dst then
-                newMap := newMap.push (d, s.union cls)
-                found := true
-              else
-                newMap := newMap.push (d, s)
-            if !found then
-              newMap := newMap.push (dst, cls)
-            edgeMap := newMap
+            match edgeSets.get? dst with
+            | some prev => edgeSets := edgeSets.insert dst (prev.union cls)
+            | none =>
+              edgeDsts := edgeDsts.push dst
+              edgeSets := edgeSets.insert dst cls
     let selfOpt := if selfSet.isEmpty then none else some selfSet
-    let edges := edgeMap.toList.map (fun (d, s) => (s, d))
+    let edges := edgeDsts.toList.map fun d => (edgeSets.getD d ByteSet.empty, d)
     states := states.push ⟨sid, acc, selfOpt, edges⟩
-  -- Longest-match tracking is needed iff any accepting state has outgoing edges or a self-loop
-  -- (or if a self-looping non-accepting state exists after an accepting state).
-  let needsLM := states.any fun st =>
-    st.accept?.isSome && (st.selfLoop.isSome || !st.edges.isEmpty)
-  return { states, needsLongestMatch := needsLM }
+  let needsLM := states.any fun st => st.accept?.isSome && !st.edges.isEmpty
+  return minimizeDFA { states, needsLongestMatch := needsLM }
 
 /-- Compute the set of possible first bytes of a regex (for disjoint skip-loop factoring). -/
 private def firstBytes (r : Regex) : ByteSet := Id.run do
